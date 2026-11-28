@@ -2297,14 +2297,63 @@ pub extern "C" fn k_kill_group(caller: i32, pgid: i32, signo: u32) -> i32 {
     }
 }
 
+/// The reason the `len` bytes at `at` encode (`proc::encode_note`), none
+/// for no bytes.
+fn pulled_note(at: gex_kmem::PAddr, len: u32) -> Option<gex_kernel::signal::Note> {
+    if len == 0 {
+        return None;
+    }
+    let len = len.min(8192);
+    let mut buf = vec![0u8; len as usize];
+    unsafe { gex_kmem::pull_checked(buf.as_mut_ptr(), at, len) };
+    gex_kernel::darwin::reason::note_decode(&buf)
+}
+
 /// A signal the kernel posts to `pid`, with no sender (a Darwin process's
-/// own timer's, from its thread calls): pending for it, its waiters woken,
-/// as [`gex_kernel::proc::ProcTable::post_kernel`] posts. No process's
+/// own timer's, from its thread calls), and the reason the `len` bytes at
+/// `at` encode: pending for it, its waiters woken, as
+/// [`gex_kernel::proc::ProcTable::post_kernel_noted`] posts. No process's
 /// kill, so not one `note_kill` keeps.
 #[no_mangle]
-pub extern "C" fn k_post_kernel(pid: i32, signo: u32) {
+pub extern "C" fn k_post_kernel(pid: i32, signo: u32, at: gex_kmem::PAddr, len: u32) {
     if (1..=64).contains(&signo) {
-        procs().post_kernel(pid, signo);
+        procs().post_kernel_noted(pid, signo, pulled_note(at, len));
+    }
+}
+
+/// [`k_kill`], each post carrying the reason the `len` bytes at `at`
+/// encode (a Darwin `kill`'s `build_signal_reason`, `terminate_with_payload`'s).
+#[no_mangle]
+pub extern "C" fn k_kill_note(caller: i32, target: i32, signo: u32, at: gex_kmem::PAddr, len: u32) -> i32 {
+    if signo != 0 {
+        note_kill(caller, target, signo);
+    }
+    match procs().kill_noted(caller, target, signo, pulled_note(at, len)) {
+        Ok(n) => n as i32,
+        Err(e) => -(e.0 as i32),
+    }
+}
+
+/// Keep a list of every signal posted to `pid` (`ProcTable::record_posts`).
+#[no_mangle]
+pub extern "C" fn k_record_posts(pid: i32) {
+    procs().record_posts(pid);
+}
+
+/// `pid`'s posts since the last take, encoded (`ProcTable::take_posts_encoded`)
+/// into the `cap` bytes at `at`: their length, taken only when it is at
+/// most `cap`; -1 when it keeps none.
+#[no_mangle]
+pub extern "C" fn k_take_posts(pid: i32, at: gex_kmem::PAddr, cap: u32) -> i32 {
+    match procs().take_posts_encoded(pid, cap as usize) {
+        None => -1,
+        Some(Err(len)) => len as i32,
+        Some(Ok(b)) => {
+            if !b.is_empty() {
+                unsafe { gex_kmem::push_checked(at, b.as_ptr(), b.len() as u32) };
+            }
+            b.len() as i32
+        }
     }
 }
 

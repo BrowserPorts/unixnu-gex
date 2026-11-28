@@ -52,6 +52,9 @@ pub struct Remote {
     /// has no negative spelling -- and the demos run a shell as pid 1, so `^C`
     /// to the foreground group is exactly this case.
     pub kill_group: extern "C" fn(caller: i32, pgid: i32, signo: u32) -> i32,
+    /// A signal the kernel posts to `pid`, with no sender (see
+    /// [`ProcTable::post_kernel`]).
+    pub post_kernel: extern "C" fn(pid: i32, signo: u32),
     pub take_signals: extern "C" fn(pid: i32) -> u64,
     /// Of `taken`, the signals `kill` sent (see [`ProcTable::take_kill_senders`]).
     pub take_kill_signals: extern "C" fn(pid: i32, taken: u64) -> u64,
@@ -2632,13 +2635,20 @@ impl ProcTable {
         self.post_kernel_noted(pid, signo, None);
     }
 
-    /// [`ProcTable::post_kernel`], the post carrying `note`.
-    pub fn post_kernel_noted(&self, pid: i32, signo: u32, note: Option<crate::signal::Note>) {
+    /// [`ProcTable::post_kernel`], the post carrying `note`. Whether the
+    /// note went with it: a table that is another's (the global kernel's)
+    /// is posted to without one, which the target's kernel takes as a post
+    /// with none (the kernel's own process its sender).
+    pub fn post_kernel_noted(&self, pid: i32, signo: u32, note: Option<crate::signal::Note>) -> bool {
+        if let Some(r) = self.remote {
+            (r.post_kernel)(pid, signo);
+            return note.is_none();
+        }
         {
             let mut t = self.lock();
-            let Some(p) = t.procs.iter_mut().find(|p| p.pid == pid) else { return };
+            let Some(p) = t.procs.iter_mut().find(|p| p.pid == pid) else { return true };
             if p.reboot {
-                return;
+                return true;
             }
             if let Some(v) = &mut p.posts {
                 v.push((signo, note));
@@ -2648,6 +2658,7 @@ impl ProcTable {
             p.queue.notify();
         }
         post_signal(&[pid], signo);
+        true
     }
 
     /// `jetsam_do_kill`'s `exit_with_reason(p, W_EXITCODE(0, SIGKILL))`:

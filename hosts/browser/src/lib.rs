@@ -505,6 +505,7 @@ extern "C" {
     fn k_has_children(ppid: i32) -> i32;
     fn k_kill(caller: i32, target: i32, signo: u32) -> i32;
     fn k_kill_group(caller: i32, pgid: i32, signo: u32) -> i32;
+    fn k_post_kernel(pid: i32, signo: u32);
     /// How many signals have been sent to anyone. One relaxed load, so a
     /// safepoint can ask "has anything happened" without taking the process
     /// table's lock a thousand times a second.
@@ -1065,6 +1066,9 @@ extern "C" fn r_kill_group(caller: i32, pgid: i32, signo: u32) -> i32 {
     signal_note("group", caller, pgid, signo);
     unsafe { k_kill_group(caller, pgid, signo) }
 }
+extern "C" fn r_post_kernel(pid: i32, signo: u32) {
+    unsafe { k_post_kernel(pid, signo) }
+}
 extern "C" fn r_take_signals(pid: i32) -> u64 {
     unsafe { k_take_signals(pid) }
 }
@@ -1182,6 +1186,7 @@ fn global_procs() -> Option<Arc<gex_kernel::proc::ProcTable>> {
             has_children: r_has_children,
             kill: r_kill,
             kill_group: r_kill_group,
+            post_kernel: r_post_kernel,
             take_signals: r_take_signals,
             take_kill_signals: r_take_kill_signals,
             kill_sender: r_kill_sender,
@@ -3280,9 +3285,9 @@ pub(crate) fn wait_code(w: &Waiting) -> i32 {
         Waiting::Futex { deadline: None, .. } => 1,
         Waiting::Futex { .. } => 2,
         Waiting::Sleep(_) => 3,
-        Waiting::Read(_) => 4,
-        Waiting::Write(_) => 5,
-        Waiting::Accept(_) => 6,
+        Waiting::Read(..) => 4,
+        Waiting::Write(..) => 5,
+        Waiting::Accept(..) => 6,
         Waiting::Child => 7,
         Waiting::Net(None) => 8,
         Waiting::Net(Some(_)) => 9,
@@ -4134,14 +4139,18 @@ enum Waiting {
     /// Sleeping until this many nanoseconds on the host clock.
     Sleep(u64),
     /// Waiting on a stream with nothing in it: a terminal nobody has typed at
-    /// yet. Ready as soon as the handle says a read would return.
-    Read(Arc<dyn gex_kernel::vfs::FileHandle>),
-    /// Waiting for room in a stream: a pipe nobody has drained yet.
-    Write(Arc<dyn gex_kernel::vfs::FileHandle>),
+    /// yet. Ready as soon as the handle says a read would return, or at the
+    /// deadline of a Darwin socket's `sb_timeo` (host nanoseconds), if it
+    /// has one ([`gex_kernel::syscalls::SbTimeo`]).
+    Read(Arc<dyn gex_kernel::vfs::FileHandle>, Option<u64>),
+    /// Waiting for room in a stream: a pipe nobody has drained yet. Its
+    /// deadline as `Read`'s.
+    Write(Arc<dyn gex_kernel::vfs::FileHandle>, Option<u64>),
     /// Waiting in a blocking `accept` for a client. Must not park as
     /// `Runnable`: `finish_parked` would answer EAGAIN (right only for a
-    /// non-blocking accept) and the server would give up.
-    Accept(Arc<dyn gex_kernel::vfs::FileHandle>),
+    /// non-blocking accept) and the server would give up. Also a receive's
+    /// wait, which can have a deadline as `Read`'s.
+    Accept(Arc<dyn gex_kernel::vfs::FileHandle>, Option<u64>),
     /// Waiting in `wait4` for a child. Possible only since processes take
     /// turns: a parent can now reach `wait4` while its child still runs.
     Child,
@@ -4300,6 +4309,9 @@ struct Owed {
     /// (`darwin::stream_round`), what the call's answer adds to what it put
     /// in before.
     darwin_written: usize,
+    /// A parked Darwin socket wait's deadline (host nanoseconds): when its
+    /// current sleep's `sb_timeo` runs out (`darwin::stream_round`).
+    darwin_sb_deadline: Option<u64>,
 }
 
 impl Run {
@@ -4323,7 +4335,7 @@ impl Waiting {
         match self {
             Waiting::Futex { deadline, .. } | Waiting::Pi { deadline, .. } => *deadline,
             Waiting::Sleep(d) => Some(*d),
-            Waiting::Net(d) | Waiting::SigWait(d) => *d,
+            Waiting::Net(d) | Waiting::SigWait(d) | Waiting::Read(_, d) | Waiting::Write(_, d) | Waiting::Accept(_, d) => *d,
             _ => None,
         }
     }
@@ -4336,6 +4348,9 @@ impl Waiting {
             Waiting::Sleep(_) => Waiting::Sleep(at),
             Waiting::Net(Some(_)) => Waiting::Net(Some(at)),
             Waiting::SigWait(Some(_)) => Waiting::SigWait(Some(at)),
+            Waiting::Read(h, Some(_)) => Waiting::Read(h, Some(at)),
+            Waiting::Write(h, Some(_)) => Waiting::Write(h, Some(at)),
+            Waiting::Accept(h, Some(_)) => Waiting::Accept(h, Some(at)),
             w => w,
         }
     }
@@ -8453,14 +8468,14 @@ fn wait_needs_page(r: &Run) -> bool {
     match &r.waiting {
         // A terminal: nobody but the page can type into it. Nor a socket
         // whose far end is the page.
-        Waiting::Read(h) | Waiting::Write(h) => !is_peer(h) || is_remote(h),
+        Waiting::Read(h, _) | Waiting::Write(h, _) => !is_peer(h) || is_remote(h),
         // Also a blocking `recv`/`recvfrom`/`recvmsg`, which parks as this
         // (`BlockOp::AcceptWait`). A socket with no wait queue (a Wisp one:
         // its bytes arrive on this Worker's own event loop) has nothing that
         // could notify a park in wasm, so it is the page's: parked here, a
         // `recv` on a host TCP socket slept until its deadline, forever.
         // One with a queue is ended by another Worker's notify, as before.
-        Waiting::Accept(h) => is_remote(h) || h.wait_queue() == 0,
+        Waiting::Accept(h, _) => is_remote(h) || h.wait_queue() == 0,
         // Every timed wait and every `poll` parks as this, whatever it is
         // watching -- a Wisp socket whose bytes arrive on this thread, a
         // descriptor the page serves, or a pipe between two guests. So look
@@ -9675,6 +9690,9 @@ fn syscall_entry(ctx: i32, pc: i64) {
                 3
             }
             SyscallOutcome::Blocking(op) => {
+                // A Darwin socket's wait: when its first sleep's `sb_timeo`
+                // runs out.
+                let sb_deadline = darwin::sb_deadline(&op);
                 let waiting = match &op {
                     gex_kernel::BlockOp::FutexWait {
                         table,
@@ -9728,10 +9746,10 @@ fn syscall_entry(ctx: i32, pc: i64) {
                                 handle.debug_state()
                             ));
                         }
-                        Waiting::Read(Arc::clone(handle))
+                        Waiting::Read(Arc::clone(handle), sb_deadline)
                     }
                     gex_kernel::BlockOp::WriteStream { handle, .. } | gex_kernel::BlockOp::WriteWait { handle, .. } => {
-                        Waiting::Write(Arc::clone(handle))
+                        Waiting::Write(Arc::clone(handle), sb_deadline)
                     }
                     // Both of these wait on something outside the guest, so
                     // both give the stack back and are re-checked by the
@@ -9752,8 +9770,8 @@ fn syscall_entry(ctx: i32, pc: i64) {
                     // A listener with nothing waiting sleeps until something
                     // does, rather than being asked again and answering
                     // EAGAIN to a caller that did not ask for it.
-                    gex_kernel::BlockOp::AcceptWait { socket } => {
-                        Waiting::Accept(Arc::clone(socket))
+                    gex_kernel::BlockOp::AcceptWait { socket, .. } => {
+                        Waiting::Accept(Arc::clone(socket), sb_deadline)
                     }
                     gex_kernel::BlockOp::FileLock { .. } => Waiting::Lock,
                     // A Darwin spawner, for its child's start in its own
@@ -9791,7 +9809,7 @@ fn syscall_entry(ctx: i32, pc: i64) {
                 // or finishes the call from what it kept (`finish_blocking`,
                 // `darwin::finished`): nothing taken from it.
                 let owed = if k.darwin {
-                    Owed { darwin: true, ..Owed::default() }
+                    Owed { darwin: true, darwin_sb_deadline: sb_deadline, ..Owed::default() }
                 } else {
                     // The kernel's own finish for a wait it parked; here the
                     // call is made again instead (`finish_parked`).
@@ -9809,6 +9827,12 @@ fn syscall_entry(ctx: i32, pc: i64) {
                     let mut r = h.threads[cur()].run();
                     r.pc = pc as u64 + gex_abi::SYSCALL_INST_BYTES;
                     r.waiting = r.park_as(waiting);
+                    // A socket's sleep ends where a snapshot's stop left it
+                    // (`park_as`), as its wait does.
+                    let mut owed = owed;
+                    if owed.darwin_sb_deadline.is_some() {
+                        owed.darwin_sb_deadline = r.waiting.deadline();
+                    }
                     r.blocked_on = Some(op);
                     r.owed = owed;
                 }
@@ -14842,8 +14866,10 @@ fn wait_ready(waiting: &Waiting, blocked_on: &Option<gex_kernel::BlockOp>, now: 
                         .is_some_and(|w| w != *val))
         }
         Waiting::Sleep(d) => now >= *d,
-        Waiting::Read(handle) => handle.poll_readable(),
-        Waiting::Write(handle) => handle.poll_writable(),
+        // A Darwin socket's wait at its `sb_timeo`'s deadline as well
+        // (`darwin::stream_round` ends it).
+        Waiting::Read(handle, deadline) => handle.poll_readable() || deadline.is_some_and(|d| now >= d),
+        Waiting::Write(handle, deadline) => handle.poll_writable() || deadline.is_some_and(|d| now >= d),
         Waiting::Net(deadline) => {
             deadline.is_some_and(|d| now >= d)
                 || match blocked_on {
@@ -14905,7 +14931,7 @@ fn wait_ready(waiting: &Waiting, blocked_on: &Option<gex_kernel::BlockOp>, now: 
             }
             _ => true,
         },
-        Waiting::Accept(socket) => socket.poll_readable(),
+        Waiting::Accept(socket, deadline) => socket.poll_readable() || deadline.is_some_and(|d| now >= d),
         Waiting::Lock => match blocked_on {
             Some(gex_kernel::BlockOp::FileLock { locks, req }) => locks.would_grant(req),
             _ => true,
@@ -14981,7 +15007,7 @@ pub extern "C" fn gex_wait_census(out: u32, max: u32) -> u32 {
             // Not just "read" but what it is reading -- the question when two
             // processes wait for each other.
             match &r.waiting {
-                Waiting::Read(h) | Waiting::Write(h) | Waiting::Accept(h) => {
+                Waiting::Read(h, _) | Waiting::Write(h, _) | Waiting::Accept(h, _) => {
                     let d = h.debug_state();
                     if !d.is_empty() {
                         s.push_str(&format!("({d})"));
@@ -15018,9 +15044,9 @@ pub(crate) fn waiting_name(w: &Waiting) -> &'static str {
         Waiting::Futex { deadline: Some(_), .. } => "futex+timeout",
         Waiting::Futex { .. } => "futex",
         Waiting::Sleep(_) => "sleep",
-        Waiting::Read(_) => "read",
-        Waiting::Write(_) => "write",
-        Waiting::Accept(_) => "accept",
+        Waiting::Read(..) => "read",
+        Waiting::Write(..) => "write",
+        Waiting::Accept(..) => "accept",
         Waiting::Lock => "lock",
         Waiting::Child => "wait4",
         Waiting::Net(Some(_)) => "net+timeout",
@@ -15110,7 +15136,7 @@ fn report_idle(why: u8) {
                 // that says "0 buffered" is a different bug from a terminal
                 // waiting for a key nobody will press.
                 match &r.waiting {
-                    Waiting::Read(h) | Waiting::Write(h) | Waiting::Accept(h) => {
+                    Waiting::Read(h, _) | Waiting::Write(h, _) | Waiting::Accept(h, _) => {
                         let d = h.debug_state();
                         if !d.is_empty() {
                             out.push_str(&format!("({d})"));
@@ -15193,11 +15219,11 @@ fn wait_why(r: &Run) -> u8 {
     match &r.waiting {
         // Like a read: a pipe or socket is drained by another
         // process, a terminal by the page.
-        Waiting::Write(handle) => mask |= by_kind(handle),
+        Waiting::Write(handle, _) => mask |= by_kind(handle),
         // A listener's client connects from outside the guest,
         // so the event loop must turn.
-        Waiting::Accept(_) => mask |= 2,
-        Waiting::Read(handle) => {
+        Waiting::Accept(..) => mask |= 2,
+        Waiting::Read(handle, _) => {
             mask |= by_kind(handle);
         }
         // Every timed wait and poll parks as `Net`, but most are
@@ -15725,9 +15751,9 @@ fn park_free(op: gex_kernel::BlockOp, restore_sigmask: Option<u64>, pc: u64) -> 
             if tracing() {
                 trace_line(&format!("[gex:{}] park read {}\n", my_pid(), handle.debug_state()));
             }
-            Waiting::Read(Arc::clone(handle))
+            Waiting::Read(Arc::clone(handle), None)
         }
-        gex_kernel::BlockOp::WriteStream { handle, .. } | gex_kernel::BlockOp::WriteWait { handle, .. } => Waiting::Write(Arc::clone(handle)),
+        gex_kernel::BlockOp::WriteStream { handle, .. } | gex_kernel::BlockOp::WriteWait { handle, .. } => Waiting::Write(Arc::clone(handle), None),
         // As the kernel's park: re-checked on the scheduler's way round,
         // woken by the descriptors' queues (`waitq::queues_of`).
         gex_kernel::BlockOp::Poll { deadline, .. } => Waiting::Net(deadline.map(|d| turn_now() + d.as_nanos() as u64)),
@@ -15752,7 +15778,7 @@ fn park_free(op: gex_kernel::BlockOp, restore_sigmask: Option<u64>, pc: u64) -> 
         gex_kernel::BlockOp::Sleep(d) => Waiting::Sleep(turn_now() + d.as_nanos() as u64),
         // A `recvmsg` on a blocking socket: until it is readable, then made
         // again (`Owed::reissue`).
-        gex_kernel::BlockOp::AcceptWait { socket } => Waiting::Accept(Arc::clone(socket)),
+        gex_kernel::BlockOp::AcceptWait { socket, .. } => Waiting::Accept(Arc::clone(socket), None),
         // A file lock held in the way, as the kernel's park.
         gex_kernel::BlockOp::FileLock { .. } => Waiting::Lock,
         // A blocking `connect`, as the kernel's park: until the
@@ -16325,7 +16351,7 @@ fn finish_parked(
                 r => r,
             }
         }
-        gex_kernel::BlockOp::ReadStream { handle, buf, len, vectors: None } => {
+        gex_kernel::BlockOp::ReadStream { handle, buf, len, vectors: None, .. } => {
             // Into the guest's buffer, with nothing in between.
             //
             // This is the read that parked, finished by the scheduler, and it
@@ -16346,7 +16372,7 @@ fn finish_parked(
         gex_kernel::BlockOp::WriteStream { xnu: Some(_), .. } | gex_kernel::BlockOp::WriteWait { .. } => {
             unreachable!("a Darwin write's wait finished as a Linux one's; its kernel ends it (darwin::finished)")
         }
-        gex_kernel::BlockOp::WriteStream { handle, buf, len, gathered, xnu: None } => {
+        gex_kernel::BlockOp::WriteStream { handle, buf, len, gathered, xnu: None, .. } => {
             // One turn's worth; the scheduler brings the thread back while
             // anything is left, because the descriptor stays unwritable until
             // the reader has drained.
@@ -16364,7 +16390,7 @@ fn finish_parked(
         }
         // `accept` is finished by the kernel, which is the only thing with a
         // descriptor table; the wait here is only for a connection to arrive.
-        gex_kernel::BlockOp::AcceptWait { socket } => {
+        gex_kernel::BlockOp::AcceptWait { socket, .. } => {
             if socket.poll_readable() {
                 Ok(0)
             } else {

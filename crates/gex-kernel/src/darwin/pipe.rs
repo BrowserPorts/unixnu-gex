@@ -250,6 +250,7 @@ impl Kernel {
             len: orig - done,
             gathered: Some(data[done..].into()),
             xnu: Some((orig, done as u64)),
+            timeout: None,
         }))
     }
 

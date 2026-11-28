@@ -2398,8 +2398,7 @@ impl Kernel {
                     flags.fetch_and(!cs::VALID, Ordering::AcqRel);
                     if f & cs::KILL != 0 {
                         flags.fetch_or(cs::KILLED, Ordering::AcqRel);
-                        let note = self.darwin_signal_reason(super::signal::dsig::SIGKILL);
-                        self.procs.post_kernel_noted(pid, signal_to_linux(super::signal::dsig::SIGKILL), Some(note));
+                        self.darwin_cs_kill(pid);
                     }
                 }
                 Ok(0)
@@ -2411,8 +2410,7 @@ impl Kernel {
             csop::MARKKILL => {
                 let f = flags.fetch_or(cs::KILL, Ordering::AcqRel);
                 if f & cs::VALID == 0 {
-                    let note = self.darwin_signal_reason(super::signal::dsig::SIGKILL);
-                    self.procs.post_kernel_noted(pid, signal_to_linux(super::signal::dsig::SIGKILL), Some(note));
+                    self.darwin_cs_kill(pid);
                 }
                 Ok(0)
             }
@@ -2502,6 +2500,16 @@ impl Kernel {
                 Ok(0)
             }
             _ => Err(Errno::EINVAL),
+        }
+    }
+
+    /// csops' `psignal(pt, SIGKILL)` of process `pid`, its reason this
+    /// process's (`build_signal_reason`), as the sender. A process of the
+    /// page's global kernel is posted to without a reason: said.
+    fn darwin_cs_kill(&mut self, pid: i32) {
+        let note = self.darwin_signal_reason(super::signal::dsig::SIGKILL);
+        if !self.procs.post_kernel_noted(pid, signal_to_linux(super::signal::dsig::SIGKILL), Some(note)) {
+            self.darwin_unimplemented(format!("csops' SIGKILL of process {pid} of the page: its exit reason names the kernel's process, not process {} that sent it (the global kernel's post carries no reason)", self.pid));
         }
     }
 

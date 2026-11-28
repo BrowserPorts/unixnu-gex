@@ -1154,13 +1154,14 @@ pub(crate) fn safepoint(ctx_addr: u64, pc: u64) {
 /// made again once there is something); a Darwin pipe's or stream
 /// socket's write that sleeps for room to put the rest in (`WriteStream`
 /// with its `fp_writev` accounting); and a send that waits for room before
-/// its first byte (`WriteWait`, the call made again). Each one's end is the
+/// its first byte (`WriteWait`, the call made again); and `sigsuspend`'s
+/// sleep (`SigSuspend`), which only a signal ends. Each one's end is the
 /// kernel's ([`finished`]). A write to another stream (`WriteStream` with
 /// no `xnu`: one the global kernel holds, whose bytes the native host
 /// reads from the caller as the wait begins) is not parked.
 pub(crate) fn parks(op: &gex_kernel::BlockOp) -> bool {
     use gex_kernel::BlockOp;
-    matches!(op, BlockOp::FutexWait { .. } | BlockOp::ReadStream { .. } | BlockOp::AcceptWait { .. } | BlockOp::WriteStream { xnu: Some(_), .. } | BlockOp::WriteWait { .. } | BlockOp::WaitChild { jobs: Some(_), .. } | BlockOp::SpawnStart { .. })
+    matches!(op, BlockOp::FutexWait { .. } | BlockOp::ReadStream { .. } | BlockOp::AcceptWait { .. } | BlockOp::WriteStream { xnu: Some(_), .. } | BlockOp::WriteWait { .. } | BlockOp::WaitChild { jobs: Some(_), .. } | BlockOp::SpawnStart { .. } | BlockOp::SigSuspend { .. })
 }
 
 /// Whether Darwin call wait `op` is a stream's ([`stream_round`]).
@@ -1169,11 +1170,28 @@ fn on_stream(op: &gex_kernel::BlockOp) -> bool {
     matches!(op, BlockOp::ReadStream { .. } | BlockOp::AcceptWait { .. } | BlockOp::WriteStream { .. } | BlockOp::WriteWait { .. })
 }
 
-/// The page's park of Darwin call wait `op` ([`parks`]). A write whose
-/// descriptor has room, but not what the write needs (a write of at most
-/// `PIPE_BUF` goes in whole, a send needs room for its control), looks
-/// again after a millisecond, as the native host's loop does.
-fn waiting_of(op: &gex_kernel::BlockOp) -> Waiting {
+/// A socket wait's `sb_timeo` ([`gex_kernel::syscalls::SbTimeo`]): the
+/// most each of its sleeps lasts.
+fn sb_timeo_of(op: &gex_kernel::BlockOp) -> gex_kernel::syscalls::SbTimeo {
+    use gex_kernel::BlockOp;
+    match op {
+        BlockOp::ReadStream { timeout, .. } | BlockOp::AcceptWait { timeout, .. } | BlockOp::WriteWait { timeout, .. } | BlockOp::WriteStream { timeout, .. } => *timeout,
+        _ => None,
+    }
+}
+
+/// When a sleep of wait `op` that begins now runs out (host nanoseconds),
+/// if it has an `sb_timeo` ([`sb_timeo_of`]).
+pub(crate) fn sb_deadline(op: &gex_kernel::BlockOp) -> Option<u64> {
+    sb_timeo_of(op).map(|d| turn_now().saturating_add(d.as_nanos().min(u128::from(u64::MAX)) as u64))
+}
+
+/// The page's park of Darwin call wait `op` ([`parks`]), a socket's sleep
+/// ending at `deadline` ([`sb_deadline`]). A write whose descriptor has
+/// room, but not what the write needs (a write of at most `PIPE_BUF` goes
+/// in whole, a send needs room for its control), looks again after a
+/// millisecond, as the native host's loop does.
+fn waiting_of(op: &gex_kernel::BlockOp, deadline: Option<u64>) -> Waiting {
     use gex_kernel::BlockOp;
     match op {
         // The shared generation the kernel sampled before it read the word
@@ -1185,13 +1203,13 @@ fn waiting_of(op: &gex_kernel::BlockOp) -> Waiting {
             parked: parked.clone().unwrap_or_else(|| table.park(*uaddr)),
             deadline: deadline.map(|d| turn_now() + d.as_nanos() as u64),
         },
-        BlockOp::ReadStream { handle, .. } => Waiting::Read(Arc::clone(handle)),
-        BlockOp::AcceptWait { socket } => Waiting::Accept(Arc::clone(socket)),
+        BlockOp::ReadStream { handle, .. } => Waiting::Read(Arc::clone(handle), deadline),
+        BlockOp::AcceptWait { socket, .. } => Waiting::Accept(Arc::clone(socket), deadline),
         BlockOp::WriteStream { handle, .. } | BlockOp::WriteWait { handle, .. } => {
             if handle.poll_writable() {
                 Waiting::Sleep(turn_now() + 1_000_000)
             } else {
-                Waiting::Write(Arc::clone(handle))
+                Waiting::Write(Arc::clone(handle), deadline)
             }
         }
         // A child's end, stop or continue: on the first turn for WNOHANG,
@@ -1201,6 +1219,8 @@ fn waiting_of(op: &gex_kernel::BlockOp) -> Waiting {
         // A spawned child's start in its Worker, as a child's end is waited
         // for ([`spawn_waited`]).
         BlockOp::SpawnStart { .. } => Waiting::Child,
+        // `sigsuspend`: until a signal for the thread.
+        BlockOp::SigSuspend { .. } => Waiting::Signal,
         other => unreachable!("a Darwin wait the page parks is a futex wait, a stream's or a child's, not {other:?}"),
     }
 }
@@ -1291,18 +1311,25 @@ fn wait_round(k: &mut gex_kernel::syscalls::Kernel, gm: &mut GuestMem<'_>, tid: 
 /// A read (`ReadStream`): what there is, into the caller's buffer (a
 /// `readv`'s scattered). An `accept`'s or a receive's wait (`AcceptWait`):
 /// over once the socket is readable, the call then finished or made again.
-/// A Darwin pipe's or stream socket's rest (`WriteStream`, `written` of it
-/// put in since it parked): as much as there is room for, by the whole
-/// write's rules (`write_part`); all of it in, the bytes from before it
-/// parked and since; EPIPE, whatever went before (`fp_writev`); with no
-/// room and a signal pending, what went in, or EINTR if nothing did;
-/// another error, what went in since it parked, or the error if nothing
-/// did. A send's wait for room before its first byte
+/// A Darwin pipe's or stream socket's rest (`WriteStream`, `owed`'s
+/// `darwin_written` of it put in since it parked): as much as there is
+/// room for, by the whole write's rules (`write_part`); all of it in, the
+/// bytes from before it parked and since; EPIPE, whatever went before
+/// (`fp_writev`); with no room and a signal pending, what went in, or
+/// EINTR if nothing did; another error, what went in since it parked, or
+/// the error if nothing did. A send's wait for room before its first byte
 /// (`WriteWait`): over once the socket would take `resid` bytes and `clen`
-/// of control (`send_ready`), the call then made again.
-fn stream_round(k: &mut gex_kernel::syscalls::Kernel, gm: &mut GuestMem<'_>, tid: i32, op: &gex_kernel::BlockOp, written: &mut usize) -> Option<Result<u64, gex_kernel::Errno>> {
+/// of control (`send_ready`), the call then made again. A socket's wait
+/// whose sleep has run out (`owed`'s `darwin_sb_deadline`, its
+/// `sb_timeo`'s): EWOULDBLOCK, or for a send that put some in, that much.
+fn stream_round(k: &mut gex_kernel::syscalls::Kernel, gm: &mut GuestMem<'_>, tid: i32, op: &gex_kernel::BlockOp, owed: &mut Owed) -> Option<Result<u64, gex_kernel::Errno>> {
     use gex_kernel::{BlockOp, Errno};
     let turn = |k: &mut gex_kernel::syscalls::Kernel| k.signal_pending_for(tid).then_some(Err(Errno::EINTR));
+    // A socket's sleep that has run out (`sbwait`'s EWOULDBLOCK); one that
+    // sleeps again has all of its `sb_timeo` again.
+    let now = turn_now();
+    let out = owed.darwin_sb_deadline.is_some_and(|d| now >= d);
+    let fresh = sb_deadline(op);
     // The wait sleeps again: a pipe's reader marks the pipe as it goes to
     // sleep (PIPE_WANTR), whether or not a signal ends the sleep at once.
     let sleep = |k: &mut gex_kernel::syscalls::Kernel, handle: &dyn gex_kernel::vfs::FileHandle| {
@@ -1310,7 +1337,7 @@ fn stream_round(k: &mut gex_kernel::syscalls::Kernel, gm: &mut GuestMem<'_>, tid
         turn(k)
     };
     match op {
-        BlockOp::ReadStream { handle, buf, len, vectors } => {
+        BlockOp::ReadStream { handle, buf, len, vectors, .. } => {
             if handle.poll_readable() {
                 let mut tmp = vec![0u8; *len];
                 // Another reader of the same stream took it: wait again
@@ -1318,6 +1345,7 @@ fn stream_round(k: &mut gex_kernel::syscalls::Kernel, gm: &mut GuestMem<'_>, tid
                 let n = match handle.read_at(0, &mut tmp) {
                     Err(Errno::EAGAIN) => {
                         gex_kernel::darwin::thinfo::sleep_again();
+                        owed.darwin_sb_deadline = fresh;
                         return sleep(k, handle.as_ref());
                     }
                     Err(e) => return Some(Err(e)),
@@ -1329,15 +1357,18 @@ fn stream_round(k: &mut gex_kernel::syscalls::Kernel, gm: &mut GuestMem<'_>, tid
                 };
                 return Some(put.map(|()| n));
             }
+            if out {
+                return Some(Err(Errno::EAGAIN));
+            }
             sleep(k, handle.as_ref())
         }
         BlockOp::WriteStream { handle, gathered: Some(data), xnu: Some((orig, before)), .. } => {
             // What went in before this look: a write that put some in and
             // finds no room again sleeps again (`pipe_write`'s msleep, one
             // more `_sleep`).
-            let had = *written;
+            let had = owed.darwin_written;
             loop {
-                let done = *written;
+                let done = owed.darwin_written;
                 if done == data.len() {
                     return Some(Ok(before + done as u64));
                 }
@@ -1351,6 +1382,12 @@ fn stream_round(k: &mut gex_kernel::syscalls::Kernel, gm: &mut GuestMem<'_>, tid
                     }
                     if done > had {
                         gex_kernel::darwin::thinfo::sleep_again();
+                        owed.darwin_sb_deadline = fresh;
+                    } else if out {
+                        // A socket's send whose sleep ran out: what it put
+                        // in, or EWOULDBLOCK for none (sendit).
+                        let total = before + done as u64;
+                        return Some(if total > 0 { Ok(total) } else { Err(Errno::EAGAIN) });
                     }
                     return None;
                 }
@@ -1362,23 +1399,30 @@ fn stream_round(k: &mut gex_kernel::syscalls::Kernel, gm: &mut GuestMem<'_>, tid
                     Err(Errno::EAGAIN) => {
                         gex_kernel::darwin::thinfo::sleep_again();
                         gex_kernel::darwin::pipe::sleeps(handle.as_ref(), true);
+                        owed.darwin_sb_deadline = fresh;
                         return None;
                     }
-                    Ok(n) => *written += n as usize,
+                    Ok(n) => owed.darwin_written += n as usize,
                     Err(_) if done > 0 => return Some(Ok(before + done as u64)),
                     Err(e) => return Some(Err(e)),
                 }
             }
         }
-        BlockOp::AcceptWait { socket } => {
+        BlockOp::AcceptWait { socket, .. } => {
             if socket.poll_readable() {
                 return Some(Ok(0));
             }
+            if out {
+                return Some(Err(Errno::EAGAIN));
+            }
             turn(k)
         }
-        BlockOp::WriteWait { handle, resid, clen } => {
+        BlockOp::WriteWait { handle, resid, clen, .. } => {
             if handle.send_ready(*resid, *clen) {
                 return Some(Ok(0));
+            }
+            if out {
+                return Some(Err(Errno::EAGAIN));
             }
             turn(k)
         }
@@ -1388,7 +1432,7 @@ fn stream_round(k: &mut gex_kernel::syscalls::Kernel, gm: &mut GuestMem<'_>, tid
 
 /// A Darwin call that parked on what the page does not park
 /// (`SyscallOutcome::Blocking` other than [`parks`]'): a Darwin `wait4`
-/// (stops and continues), `sigsuspend`, a `connect` that waits, or a write
+/// (stops and continues), a `connect` that waits, or a write
 /// to a stream the global kernel holds, among others, which the page's
 /// Linux waits do not finish as the kernel does. Reported, and the call
 /// ended through the kernel with ENOSYS; the outcome is the call's.
@@ -1452,7 +1496,7 @@ pub(crate) fn finished(h: &mut Host, r: &mut Run, i: usize, ctx_addr: u64, tid: 
         return match spawn_waited(h, ctx_addr, pc, pid, pid_addr) {
             Some(done) => done,
             None => {
-                r.waiting = r.park_as(waiting_of(&op));
+                r.waiting = r.park_as(waiting_of(&op, None));
                 r.blocked_on = Some(op);
                 r.owed = owed;
                 Done::Parked
@@ -1465,7 +1509,7 @@ pub(crate) fn finished(h: &mut Host, r: &mut Run, i: usize, ctx_addr: u64, tid: 
         h.kernel.enter_thread(&ks);
         let mut gm = guest();
         let res = if stream {
-            match stream_round(&mut h.kernel, &mut gm, tid, &op, &mut owed.darwin_written) {
+            match stream_round(&mut h.kernel, &mut gm, tid, &op, &mut owed) {
                 Some(res) => res,
                 None => return None,
             }
@@ -1474,6 +1518,15 @@ pub(crate) fn finished(h: &mut Host, r: &mut Run, i: usize, ctx_addr: u64, tid: 
                 Some(res) => res,
                 None => return None,
             }
+        } else if matches!(op, gex_kernel::BlockOp::SigSuspend { .. }) {
+            // `sigsuspend`'s sleep: over, EINTR, once a signal is pending
+            // for the thread (the native host's `interrupted`), its mask
+            // put back by the kernel through the handler's frame; else it
+            // sleeps on.
+            if !h.kernel.signal_pending_for(tid) {
+                return None;
+            }
+            Err(Errno::EINTR)
         } else if timed_out {
             Err(Errno::ETIMEDOUT)
         } else if by_signal && h.kernel.signal_pending_for(tid) {
@@ -1502,7 +1555,7 @@ pub(crate) fn finished(h: &mut Host, r: &mut Run, i: usize, ctx_addr: u64, tid: 
     // A stream's wait that goes on: parked again on the same wait, with
     // what a write has put in so far.
     let Some(out) = out else {
-        r.waiting = r.park_as(waiting_of(&op));
+        r.waiting = r.park_as(waiting_of(&op, owed.darwin_sb_deadline));
         r.blocked_on = Some(op);
         r.owed = owed;
         return Done::Parked;
@@ -1514,9 +1567,16 @@ pub(crate) fn finished(h: &mut Host, r: &mut Run, i: usize, ctx_addr: u64, tid: 
         SyscallOutcome::Continue => Done::At(ctx_addr, pc),
         SyscallOutcome::Resume(target) => Done::At(ctx_addr, target),
         SyscallOutcome::Blocking(op) => {
-            r.waiting = r.park_as(waiting_of(&op));
+            let deadline = sb_deadline(&op);
+            r.waiting = r.park_as(waiting_of(&op, deadline));
+            // As the wait's, where a snapshot's stop left it (`park_as`); a
+            // send's look again in a millisecond is not its sleep.
+            let deadline = match &r.waiting {
+                Waiting::Read(_, d) | Waiting::Write(_, d) | Waiting::Accept(_, d) => *d,
+                _ => deadline,
+            };
             r.blocked_on = Some(op);
-            r.owed = Owed { darwin: true, ..Owed::default() };
+            r.owed = Owed { darwin: true, darwin_sb_deadline: deadline, ..Owed::default() };
             Done::Parked
         }
         SyscallOutcome::Exit(code) => Done::Ends(code),

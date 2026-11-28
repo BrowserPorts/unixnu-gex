@@ -41,6 +41,8 @@ pub mod so {
     pub const RCVBUF: u32 = 0x1002;
     pub const SNDLOWAT: u32 = 0x1003;
     pub const RCVLOWAT: u32 = 0x1004;
+    pub const SNDTIMEO: u32 = 0x1005;
+    pub const RCVTIMEO: u32 = 0x1006;
     pub const NREAD: u32 = 0x1020;
     pub const NOSIGPIPE: u32 = 0x1022;
     pub const NWRITE: u32 = 0x1024;
@@ -80,6 +82,11 @@ pub struct SockOpts {
     pub keepcnt: u32,
     /// The receive buffer's SB_USRSIZE: SO_RCVBUF set its size.
     pub rcv_usrsize: bool,
+    /// The receive and send buffers' `sb_timeo` (`tv_sec`, `tv_usec`): the
+    /// most each `sbwait` of a call on the buffer sleeps; zero for no
+    /// limit.
+    pub rcv_timeo: (i64, i32),
+    pub snd_timeo: (i64, i32),
 }
 
 impl SockOpts {
@@ -101,14 +108,17 @@ impl SockOpts {
             keepintvl: 0,
             keepcnt: 0,
             rcv_usrsize: false,
+            rcv_timeo: (0, 0),
+            snd_timeo: (0, 0),
         }
     }
 
     /// `sonewconn`: a connection's new socket's options from its
     /// listener's: `so_options` but `SO_ACCEPTCONN`, the linger and
     /// `SOF_NOSIGPIPE`, buffers of the listener's sizes and the low-water
-    /// marks `soreserve` gives a new socket; and TCP's, as its new
-    /// connection takes them from the listener's.
+    /// marks `soreserve` gives a new socket, no `sb_timeo` (its buffers'
+    /// as `soalloc` zeroed them); and TCP's, as its new connection takes
+    /// them from the listener's.
     pub fn inherited(head: &SockOpts, snd_hiwat: u32, rcv_hiwat: u32) -> SockOpts {
         SockOpts {
             options: head.options & !so::ACCEPTCONN,
@@ -125,13 +135,15 @@ impl SockOpts {
             keepintvl: head.keepintvl,
             keepcnt: head.keepcnt,
             rcv_usrsize: head.rcv_usrsize,
+            rcv_timeo: (0, 0),
+            snd_timeo: (0, 0),
         }
     }
 
     /// `soreserve`'s for a socket that has set none: buffers of the given
     /// sizes, a receive low-water mark of 1 and a send one of MCLBYTES.
     pub fn reserved(snd_hiwat: u32, rcv_hiwat: u32) -> SockOpts {
-        SockOpts { options: 0, linger: 0, rcv_hiwat, snd_hiwat, rcv_lowat: 1, snd_lowat: MCLBYTES.min(snd_hiwat), tcp_nodelay: false, nosigpipe: false, keepidle: 0, keepintvl: 0, keepcnt: 0, rcv_usrsize: false }
+        SockOpts { options: 0, linger: 0, rcv_hiwat, snd_hiwat, rcv_lowat: 1, snd_lowat: MCLBYTES.min(snd_hiwat), tcp_nodelay: false, nosigpipe: false, keepidle: 0, keepintvl: 0, keepcnt: 0, rcv_usrsize: false, rcv_timeo: (0, 0), snd_timeo: (0, 0) }
     }
 
     /// What of these options a TCP connection's control block reads.
@@ -146,6 +158,18 @@ impl SockOpts {
             rcv_usrsize: self.rcv_usrsize,
         }
     }
+}
+
+/// How long each sleep of a call waiting on a Darwin socket's receive
+/// (`rcv`) or send buffer lasts at most: its `sb_timeo` as `sbwait`'s
+/// `msleep` makes it a deadline from now (none for a zero one, or one past
+/// what a deadline here can name; nothing left for one already past).
+/// `None` too for a file that is no socket, or one that set no options.
+pub fn sb_timeo(file: &crate::file::OpenFile, rcv: bool) -> Option<std::time::Duration> {
+    let kept = file.handle.xnu_sockopts().or_else(|| *file.darwin_sockopt.lock().unwrap_or_else(|e| e.into_inner()))?;
+    let (sec, usec) = if rcv { kept.rcv_timeo } else { kept.snd_timeo };
+    let deadline = super::mach::msleep_deadline(sec, i64::from(usec) * 1000)?;
+    Some(deadline.saturating_duration_since(super::time::Instant::now()))
 }
 
 /// `sbreserve`: a buffer's high-water mark set to `cc` (no more than
@@ -327,6 +351,20 @@ impl Kernel {
                 o.keepcnt = v as u32;
             }
             so::NOSIGPIPE => o.nosigpipe = i32::from_le_bytes(copyin(4)?[..4].try_into().unwrap()) != 0,
+            // sooptcopyin_timeval: a 64-bit process's user64_timeval, its
+            // seconds not negative and its microseconds under a second.
+            so::SNDTIMEO | so::RCVTIMEO => {
+                let b = copyin(16)?;
+                let (sec, usec) = (i64::from_le_bytes(b[0..8].try_into().unwrap()), i32::from_le_bytes(b[8..12].try_into().unwrap()));
+                if sec < 0 || !(0..1_000_000).contains(&usec) {
+                    return Err(Errno::EDOM);
+                }
+                if name == so::SNDTIMEO {
+                    o.snd_timeo = (sec, usec);
+                } else {
+                    o.rcv_timeo = (sec, usec);
+                }
+            }
             _ => unreachable!("an option kept here"),
         }
         let change = match name {
@@ -411,6 +449,11 @@ impl Kernel {
             n if n == TCP_KEEPCNT | TCP_LEVEL => (if o.keepcnt > 0 { o.keepcnt as i32 } else { tcp_sysctl::get(&tcp_sysctl::KEEPCNT) }).to_le_bytes().to_vec(),
             // so_flags & SOF_NOSIGPIPE, which is 1.
             so::NOSIGPIPE => i32::from(o.nosigpipe).to_le_bytes().to_vec(),
+            // sooptcopyout_timeval: a user64_timeval, its padding zero.
+            so::SNDTIMEO | so::RCVTIMEO => {
+                let (sec, usec) = if name == so::SNDTIMEO { o.snd_timeo } else { o.rcv_timeo };
+                [sec.to_le_bytes().as_slice(), &usec.to_le_bytes(), &[0; 4]].concat()
+            }
             _ => return Err(Errno::ENOPROTOOPT),
         };
         // sooptcopyout: as much as there is room for, and that much said.
@@ -528,7 +571,7 @@ pub(crate) fn is_broadcast(m: &GuestMem<'_>, addr: u64, len: u64) -> bool {
 fn handled(name: u32) -> bool {
     matches!(
         name,
-        so::DEBUG | so::KEEPALIVE | so::DONTROUTE | so::USELOOPBACK | so::BROADCAST | so::REUSEADDR | so::REUSEPORT | so::OOBINLINE | so::LINGER | so::LINGER_SEC | so::SNDBUF | so::RCVBUF | so::SNDLOWAT | so::RCVLOWAT | so::NOSIGPIPE
+        so::DEBUG | so::KEEPALIVE | so::DONTROUTE | so::USELOOPBACK | so::BROADCAST | so::REUSEADDR | so::REUSEPORT | so::OOBINLINE | so::LINGER | so::LINGER_SEC | so::SNDBUF | so::RCVBUF | so::SNDLOWAT | so::RCVLOWAT | so::NOSIGPIPE | so::SNDTIMEO | so::RCVTIMEO
     )
 }
 

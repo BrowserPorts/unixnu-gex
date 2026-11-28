@@ -143,7 +143,7 @@ fn queues_of(mut qs: Vec<u32>, waiting: &Waiting, blocked_on: &Option<gex_kernel
     match waiting {
         Waiting::Futex { parked, .. } => qs.push(unsafe { k_futex_queue(parked.addr()) }),
         Waiting::Pi { addr, .. } => qs.push(unsafe { k_futex_queue(*addr) }),
-        Waiting::Read(h) | Waiting::Write(h) | Waiting::Accept(h) => handle(h, &mut qs),
+        Waiting::Read(h, _) | Waiting::Write(h, _) | Waiting::Accept(h, _) => handle(h, &mut qs),
         Waiting::Lock => {
             if let Some(gex_kernel::BlockOp::FileLock { locks, .. }) = blocked_on {
                 qs.push(locks.queue_id());
@@ -182,6 +182,8 @@ fn soonest_of(waiting: &Waiting, blocked_on: &Option<gex_kernel::BlockOp>, now: 
     let mut soonest = match waiting {
         Waiting::Sleep(at) => Some(*at),
         Waiting::Futex { deadline, .. } | Waiting::Net(deadline) | Waiting::Pi { deadline, .. } | Waiting::SigWait(deadline) => *deadline,
+        // A Darwin socket's `sb_timeo`.
+        Waiting::Read(_, deadline) | Waiting::Write(_, deadline) | Waiting::Accept(_, deadline) => *deadline,
         _ => None,
     };
     let mut clock = |h: &Arc<dyn gex_kernel::vfs::FileHandle>| {
@@ -191,7 +193,7 @@ fn soonest_of(waiting: &Waiting, blocked_on: &Option<gex_kernel::BlockOp>, now: 
         }
     };
     match waiting {
-        Waiting::Read(h) | Waiting::Write(h) | Waiting::Accept(h) => clock(h),
+        Waiting::Read(h, _) | Waiting::Write(h, _) | Waiting::Accept(h, _) => clock(h),
         Waiting::Net(_) => {
             if let Some(gex_kernel::BlockOp::Poll { fds, .. }) = blocked_on {
                 for p in fds {
@@ -270,9 +272,9 @@ fn same_wait(a: &Waiting, b: &Waiting) -> bool {
             p.addr() == q.addr() && g == k
         }
         (Waiting::Sleep(x), Waiting::Sleep(y)) => x == y,
-        (Waiting::Read(x), Waiting::Read(y))
-        | (Waiting::Write(x), Waiting::Write(y))
-        | (Waiting::Accept(x), Waiting::Accept(y)) => Arc::ptr_eq(x, y),
+        (Waiting::Read(x, d), Waiting::Read(y, e))
+        | (Waiting::Write(x, d), Waiting::Write(y, e))
+        | (Waiting::Accept(x, d), Waiting::Accept(y, e)) => Arc::ptr_eq(x, y) && d == e,
         (Waiting::Net(x), Waiting::Net(y)) => x == y,
         (Waiting::Pi { addr: a, gen: g, .. }, Waiting::Pi { addr: b, gen: k, .. }) => a == b && g == k,
         (Waiting::Child, Waiting::Child) | (Waiting::Signal, Waiting::Signal) | (Waiting::Lock, Waiting::Lock) => true,
@@ -512,7 +514,7 @@ fn split_begin() -> Option<(usize, u64, u64)> {
             c.borrow().as_ref().map(|t| {
                 let r = t.run.lock().unwrap_or_else(|e| e.into_inner());
                 match &r.waiting {
-                    Waiting::Read(h) => {
+                    Waiting::Read(h, _) => {
                         let k = match h.metadata().map(|m| m.file_type) {
                             Ok(gex_kernel::vfs::FileType::Fifo) => READ_PIPE,
                             Ok(gex_kernel::vfs::FileType::Socket) => READ_PIPE + 1,

@@ -2343,6 +2343,29 @@ fn time_left(deadline: std::time::Duration, elapsed: std::time::Duration) -> Opt
     deadline.checked_sub(elapsed).filter(|d| !d.is_zero())
 }
 
+/// A Darwin socket wait's `sb_timeo` ([`gex_kernel::syscalls::SbTimeo`]):
+/// the current sleep (`sbwait`'s `msleep`) and the most it lasts.
+struct SbTimer {
+    limit: Option<std::time::Duration>,
+    since: std::time::Instant,
+}
+
+impl SbTimer {
+    fn new(limit: Option<std::time::Duration>) -> SbTimer {
+        SbTimer { limit, since: std::time::Instant::now() }
+    }
+
+    /// Another sleep, all of the limit again (`sbwait` called again).
+    fn again(&mut self) {
+        self.since = std::time::Instant::now();
+    }
+
+    /// Whether the sleep has run out (`EWOULDBLOCK`).
+    fn out(&self) -> bool {
+        self.limit.is_some_and(|l| self.since.elapsed() >= l)
+    }
+}
+
 #[cfg(test)]
 mod cache_key_tests {
     use super::{cache_key, Options};
@@ -2547,7 +2570,7 @@ fn perform_block(
                 turn!(poll, seen);
             }
         }
-        BlockOp::WriteStream { handle, buf, len, gathered, xnu } => {
+        BlockOp::WriteStream { handle, buf, len, gathered, xnu, timeout } => {
             let data = match gathered {
                 Some(g) => g.to_vec(),
                 None => GuestMem::new(data).read(buf, len)?.to_vec(),
@@ -2561,6 +2584,10 @@ fn perform_block(
             // write's loop sleeps again once it has filled the room a read
             // woke it for (`pipe_write`'s msleep, one more `_sleep`).
             let mut progressed = false;
+            // A Darwin socket's send: each sleep for room lasts its
+            // `sb_timeo` at most, the send then over with what it put in
+            // (sendit), or EWOULDBLOCK for none.
+            let mut timer = SbTimer::new(timeout);
             while done < data.len() {
                 let seen = ready::seq();
                 if !handle.write_ready(data.len() - done, orig) {
@@ -2575,6 +2602,11 @@ fn perform_block(
                     }
                     if std::mem::take(&mut progressed) {
                         gex_kernel::darwin::thinfo::sleep_again();
+                        timer.again();
+                    }
+                    if timer.out() {
+                        let total = before + done as u64;
+                        return if total > 0 { Ok(total) } else { Err(Errno::EAGAIN) };
                     }
                     blocked::write_stream(seen, std::time::Duration::from_millis(1));
                     continue;
@@ -2595,6 +2627,7 @@ fn perform_block(
                         progressed = false;
                         gex_kernel::darwin::thinfo::sleep_again();
                         gex_kernel::darwin::pipe::sleeps(handle.as_ref(), true);
+                        timer.again();
                         blocked::write_stream(seen, std::time::Duration::from_millis(1));
                         continue;
                     }
@@ -2606,8 +2639,11 @@ fn perform_block(
             }
             Ok(before + done as u64)
         }
-        BlockOp::ReadStream { handle, buf, len, vectors } => {
+        BlockOp::ReadStream { handle, buf, len, vectors, timeout } => {
             let mut tmp = vec![0u8; len];
+            // A Darwin socket's receive: each sleep lasts its `sb_timeo` at
+            // most, the call then over with EWOULDBLOCK.
+            let mut timer = SbTimer::new(timeout);
             loop {
                 let seen = ready::seq();
                 service(data);
@@ -2618,6 +2654,7 @@ fn perform_block(
                     let n = match handle.read_at(0, &mut tmp) {
                         Err(Errno::EAGAIN) => {
                             gex_kernel::darwin::thinfo::sleep_again();
+                            timer.again();
                             continue;
                         }
                         r => r?,
@@ -2633,6 +2670,9 @@ fn perform_block(
                 // A Darwin pipe's reader marks the pipe as it sleeps
                 // (PIPE_WANTR).
                 gex_kernel::darwin::pipe::sleeps(handle.as_ref(), false);
+                if timer.out() {
+                    return Err(Errno::EAGAIN);
+                }
                 turn!(read_stream, seen);
             }
         }
@@ -2689,22 +2729,36 @@ fn perform_block(
         // A Darwin socket's send with no room before its first byte: only
         // the wait, for the call to be made again by the kernel, which has
         // the descriptor table its control's descriptors come from.
-        BlockOp::WriteWait { handle, resid, clen } => loop {
-            let seen = ready::seq();
-            service(data);
-            if handle.send_ready(resid, clen) {
-                return Ok(0);
+        // Its sleep lasts the socket's send `sb_timeo` at most: EWOULDBLOCK,
+        // nothing sent.
+        BlockOp::WriteWait { handle, resid, clen, timeout } => {
+            let timer = SbTimer::new(timeout);
+            loop {
+                let seen = ready::seq();
+                service(data);
+                if handle.send_ready(resid, clen) {
+                    return Ok(0);
+                }
+                if timer.out() {
+                    return Err(Errno::EAGAIN);
+                }
+                turn!(write_wait, seen);
             }
-            turn!(write_wait, seen);
-        },
-        BlockOp::AcceptWait { socket } => {
+        }
+        BlockOp::AcceptWait { socket, timeout } => {
             // Only the wait: the descriptor is made by the kernel afterwards,
-            // which is the one place that has a descriptor table.
+            // which is the one place that has a descriptor table. A
+            // receive's (the call made again then) lasts the socket's
+            // `sb_timeo` at most: EWOULDBLOCK.
+            let timer = SbTimer::new(timeout);
             loop {
                 let seen = ready::seq();
                 service(data);
                 if socket.poll_readable() {
                     return Ok(0);
+                }
+                if timer.out() {
+                    return Err(Errno::EAGAIN);
                 }
                 turn!(accept, seen);
             }

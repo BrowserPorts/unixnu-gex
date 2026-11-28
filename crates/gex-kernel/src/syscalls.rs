@@ -394,6 +394,8 @@ pub enum BlockOp {
         /// of `buf`, so no other reader takes bytes from between them
         /// ([`scatter`]).
         vectors: Option<Arc<[(u64, u64)]>>,
+        /// A Darwin socket's receive `sb_timeo` ([`SbTimeo`]).
+        timeout: SbTimeo,
     },
     /// A `connect` on a descriptor that is not non-blocking. Ready once the
     /// connection is up, refused, or gone.
@@ -408,6 +410,10 @@ pub enum BlockOp {
     /// `poll_readable`, which for a listener means a connection is waiting.
     AcceptWait {
         socket: Arc<dyn crate::vfs::FileHandle>,
+        /// A receive's wait (a Darwin socket's): its `sb_timeo`
+        /// ([`SbTimeo`]). An `accept`'s has none: `accept_nocancel`'s
+        /// sleep has no timeout.
+        timeout: SbTimeo,
     },
     /// A Darwin socket's send with no room before its first byte: until
     /// [`crate::vfs::FileHandle::send_ready`] says a send of `resid` bytes
@@ -417,6 +423,8 @@ pub enum BlockOp {
         handle: Arc<dyn crate::vfs::FileHandle>,
         resid: usize,
         clen: usize,
+        /// The socket's send `sb_timeo` ([`SbTimeo`]).
+        timeout: SbTimeo,
     },
     /// A `poll` with nothing ready yet. The descriptors travel with it so the
     /// host can ask again without going back through the kernel.
@@ -439,6 +447,8 @@ pub enum BlockOp {
         /// by ([`crate::vfs::FileHandle::write_part`]), and the bytes it put
         /// in before it parked, which the call's answer counts.
         xnu: Option<(usize, u64)>,
+        /// A Darwin socket's send `sb_timeo` ([`SbTimeo`]).
+        timeout: SbTimeo,
     },
     /// `wait4`. Blocks until one of `children` has a status to collect.
     WaitChild {
@@ -488,6 +498,16 @@ pub enum BlockOp {
     /// native host starts the child in the call (`start_darwin_spawn`).
     SpawnStart { pid: i32, pid_addr: u64 },
 }
+
+/// A Darwin socket's `sb_timeo` for the buffer a wait is on
+/// ([`crate::darwin::sockopt::sb_timeo`]): the most each of its sleeps
+/// (`sbwait`'s `msleep`) lasts. One that runs out ends the wait with
+/// `EAGAIN` (EWOULDBLOCK), or, for a send that put some in, with what it
+/// put in (`sendit`). A sleep that ends and is followed by another (what
+/// woke a read taken by another reader, a send that put some in and finds
+/// no room again) has all of it again. `None`: no limit (every wait but a
+/// Darwin socket's with one set).
+pub type SbTimeo = Option<std::time::Duration>;
 
 /// What a Darwin `wait4` or `waitid` reports of a child (kern_exit.c).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1760,6 +1780,16 @@ pub struct FdIo<'a> {
 }
 
 impl FdIo<'_> {
+    /// A Darwin process's socket `file`'s receive (`rcv`) or send
+    /// `sb_timeo` for a wait on it ([`SbTimeo`]); none for any other.
+    fn sb_timeo(&self, file: &crate::file::OpenFile, rcv: bool) -> SbTimeo {
+        if self.darwin {
+            crate::darwin::sockopt::sb_timeo(file, rcv)
+        } else {
+            None
+        }
+    }
+
     /// This process's credentials as `struct ucred` has them.
     pub fn cred(&self) -> unix::Cred {
         unix::Cred { pid: self.pid, uid: self.creds.uid(), gid: self.creds.gid() }
@@ -2096,7 +2126,7 @@ impl FdIo<'_> {
         if off != 0 || !file.would_block() || file.handle.poll_readable() {
             return None;
         }
-        Some(BlockOp::AcceptWait { socket: Arc::clone(&file.handle) })
+        Some(BlockOp::AcceptWait { socket: Arc::clone(&file.handle), timeout: None })
     }
 
     /// sendfile, copy_file_range and splice, by number.
@@ -2307,6 +2337,7 @@ impl FdIo<'_> {
                     len: a[2].min(1 << 24) as usize,
                     gathered: None,
                     xnu: None,
+                    timeout: self.sb_timeo(&file, false),
                 })
             }
             // `writev` and `readv` on a stream block as `write` and `read` do,
@@ -2340,6 +2371,7 @@ impl FdIo<'_> {
                     len: len.min(1 << 24) as usize,
                     gathered,
                     xnu: None,
+                    timeout: self.sb_timeo(&file, false),
                 })
             }
             nr::READV => {
@@ -2356,6 +2388,7 @@ impl FdIo<'_> {
                     buf,
                     len: len.min(1 << 24) as usize,
                     vectors,
+                    timeout: self.sb_timeo(&file, true),
                 })
             }
             nr::READ => {
@@ -2368,6 +2401,7 @@ impl FdIo<'_> {
                     buf: a[1],
                     len: a[2].min(1 << 24) as usize,
                     vectors: None,
+                    timeout: self.sb_timeo(&file, true),
                 })
             }
             _ => None,
@@ -2407,14 +2441,14 @@ impl FdIo<'_> {
             {
                 let vectors = if n == nr::READV { self.readv_vectors(m, a) } else { None };
                 let len = vectors.as_ref().map_or(len, |v| v.iter().map(|v| v.1).sum::<u64>().min(1 << 24) as usize);
-                Some(BlockOp::ReadStream { handle, buf, len, vectors })
+                Some(BlockOp::ReadStream { handle, buf, len, vectors, timeout: self.sb_timeo(&file, true) })
             }
             nr::WRITEV if file.write_is_atomic() => {
                 let gathered = self.small_writev(m, a);
                 let len = gathered.as_ref().map_or(len, |g| g.len());
-                Some(BlockOp::WriteStream { handle, buf, len, gathered, xnu: None })
+                Some(BlockOp::WriteStream { handle, buf, len, gathered, xnu: None, timeout: self.sb_timeo(&file, false) })
             }
-            nr::WRITE | nr::SENDTO if file.write_is_atomic() => Some(BlockOp::WriteStream { handle, buf, len, gathered: None, xnu: None }),
+            nr::WRITE | nr::SENDTO if file.write_is_atomic() => Some(BlockOp::WriteStream { handle, buf, len, gathered: None, xnu: None, timeout: self.sb_timeo(&file, false) }),
             _ => None,
         }
     }
@@ -2837,7 +2871,7 @@ impl FdIo<'_> {
         if a[2] & Kernel::MSG_DONTWAIT != 0 || !file.would_block() {
             return None;
         }
-        Some(BlockOp::AcceptWait { socket: Arc::clone(&file.handle) })
+        Some(BlockOp::AcceptWait { socket: Arc::clone(&file.handle), timeout: self.sb_timeo(&file, true) })
     }
 
     pub fn recvmsg(&self, m: &mut GuestMem<'_>, fd: i32, msg: u64, flags: u64) -> SysResult {
@@ -5867,7 +5901,8 @@ impl NetIo<'_> {
                 if !file.would_block() || socket.poll_readable() {
                     return None;
                 }
-                Some(BlockOp::AcceptWait { socket })
+                let timeout = if n == nr::RECVFROM { io.sb_timeo(&file, true) } else { None };
+                Some(BlockOp::AcceptWait { socket, timeout })
             }
             _ => None,
         }
@@ -12478,7 +12513,7 @@ impl Kernel {
                 }
                 let flags = if n == nr::ACCEPT4 { a[3] } else { 0 };
                 self.retry_accept = Some((a[0] as i32, a[1], a[2], flags));
-                Some(BlockOp::AcceptWait { socket })
+                Some(BlockOp::AcceptWait { socket, timeout: None })
             }
             nr::READ | nr::READV | nr::WRITE | nr::WRITEV => self.fd_io().blocking_op(m, n, a),
             // A transfer whose input is an empty blocking stream (`cat f |
@@ -12500,6 +12535,7 @@ impl Kernel {
                 self.retry_transfer = Some((n, a));
                 Some(BlockOp::AcceptWait {
                     socket: Arc::clone(&file.handle),
+                    timeout: self.fd_io().sb_timeo(&file, true),
                 })
             }
             nr::RECVMSG => {

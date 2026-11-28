@@ -312,6 +312,7 @@ impl Kernel {
             len: resid - sent,
             gathered: Some(data[sent..].into()),
             xnu: Some((resid, sent as u64)),
+            timeout: super::sockopt::sb_timeo(file, false),
         }))
     }
 
@@ -322,7 +323,7 @@ impl Kernel {
             return Err(Errno::EAGAIN);
         }
         self.darwin_retry = Some((raw, *a));
-        Ok(Step::Wait(BlockOp::WriteWait { handle: Arc::clone(&file.handle), resid, clen }))
+        Ok(Step::Wait(BlockOp::WriteWait { handle: Arc::clone(&file.handle), resid, clen, timeout: super::sockopt::sb_timeo(file, false) }))
     }
 
     /// `unp_internalize`: one `SCM_RIGHTS` message, its length the
@@ -451,7 +452,7 @@ impl Kernel {
                     return Err(Errno::EAGAIN);
                 }
                 self.darwin_retry = Some((raw, *a));
-                return Ok(Step::Wait(BlockOp::AcceptWait { socket: Arc::clone(&file.handle) }));
+                return Ok(Step::Wait(BlockOp::AcceptWait { socket: Arc::clone(&file.handle), timeout: super::sockopt::sb_timeo(&file, true) }));
             }
             Err(e) => return Err(e),
         };

@@ -1154,13 +1154,14 @@ pub(crate) fn safepoint(ctx_addr: u64, pc: u64) {
 /// made again once there is something); a Darwin pipe's or stream
 /// socket's write that sleeps for room to put the rest in (`WriteStream`
 /// with its `fp_writev` accounting); and a send that waits for room before
-/// its first byte (`WriteWait`, the call made again). Each one's end is the
+/// its first byte (`WriteWait`, the call made again); and `sigsuspend`'s
+/// sleep (`SigSuspend`), which only a signal ends. Each one's end is the
 /// kernel's ([`finished`]). A write to another stream (`WriteStream` with
 /// no `xnu`: one the global kernel holds, whose bytes the native host
 /// reads from the caller as the wait begins) is not parked.
 pub(crate) fn parks(op: &gex_kernel::BlockOp) -> bool {
     use gex_kernel::BlockOp;
-    matches!(op, BlockOp::FutexWait { .. } | BlockOp::ReadStream { .. } | BlockOp::AcceptWait { .. } | BlockOp::WriteStream { xnu: Some(_), .. } | BlockOp::WriteWait { .. } | BlockOp::WaitChild { jobs: Some(_), .. } | BlockOp::SpawnStart { .. })
+    matches!(op, BlockOp::FutexWait { .. } | BlockOp::ReadStream { .. } | BlockOp::AcceptWait { .. } | BlockOp::WriteStream { xnu: Some(_), .. } | BlockOp::WriteWait { .. } | BlockOp::WaitChild { jobs: Some(_), .. } | BlockOp::SpawnStart { .. } | BlockOp::SigSuspend { .. })
 }
 
 /// Whether Darwin call wait `op` is a stream's ([`stream_round`]).
@@ -1218,6 +1219,8 @@ fn waiting_of(op: &gex_kernel::BlockOp, deadline: Option<u64>) -> Waiting {
         // A spawned child's start in its Worker, as a child's end is waited
         // for ([`spawn_waited`]).
         BlockOp::SpawnStart { .. } => Waiting::Child,
+        // `sigsuspend`: until a signal for the thread.
+        BlockOp::SigSuspend { .. } => Waiting::Signal,
         other => unreachable!("a Darwin wait the page parks is a futex wait, a stream's or a child's, not {other:?}"),
     }
 }
@@ -1429,7 +1432,7 @@ fn stream_round(k: &mut gex_kernel::syscalls::Kernel, gm: &mut GuestMem<'_>, tid
 
 /// A Darwin call that parked on what the page does not park
 /// (`SyscallOutcome::Blocking` other than [`parks`]'): a Darwin `wait4`
-/// (stops and continues), `sigsuspend`, a `connect` that waits, or a write
+/// (stops and continues), a `connect` that waits, or a write
 /// to a stream the global kernel holds, among others, which the page's
 /// Linux waits do not finish as the kernel does. Reported, and the call
 /// ended through the kernel with ENOSYS; the outcome is the call's.
@@ -1515,6 +1518,15 @@ pub(crate) fn finished(h: &mut Host, r: &mut Run, i: usize, ctx_addr: u64, tid: 
                 Some(res) => res,
                 None => return None,
             }
+        } else if matches!(op, gex_kernel::BlockOp::SigSuspend { .. }) {
+            // `sigsuspend`'s sleep: over, EINTR, once a signal is pending
+            // for the thread (the native host's `interrupted`), its mask
+            // put back by the kernel through the handler's frame; else it
+            // sleeps on.
+            if !h.kernel.signal_pending_for(tid) {
+                return None;
+            }
+            Err(Errno::EINTR)
         } else if timed_out {
             Err(Errno::ETIMEDOUT)
         } else if by_signal && h.kernel.signal_pending_for(tid) {

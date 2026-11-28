@@ -110,7 +110,7 @@ const DARWIN_STATIC = ['hello-static', 'bsd-carry', 'tcall', 'bsdthr', 'waits', 
 const DARWIN_STATIC_AS = { xmach: '0:0', xsys: '0:0', stdstat: '0:0' };
 /** The `darwin-dyn` image's dynamic programs, each with the arguments gexc
  *  runs it with. */
-const DARWIN_DYN = { hello: ['a', 'b'], dynspawn: [], pipespawn: [], regioncow: [], sotimeo: [] };
+const DARWIN_DYN = { hello: ['a', 'b'], dynspawn: [], pipespawn: [], regioncow: [], sotimeo: [], alarmwake: [] };
 const DARWIN_BOOT = ['DeviceTree', 'sandbox_profile.bin', 'sandbox_builtin.bin', 'sandbox_protobox.bin', 'img4_anchor.der', 'SystemVolume.attrs'];
 
 export const images = {

@@ -2297,6 +2297,17 @@ pub extern "C" fn k_kill_group(caller: i32, pgid: i32, signo: u32) -> i32 {
     }
 }
 
+/// A signal the kernel posts to `pid`, with no sender (a Darwin process's
+/// own timer's, from its thread calls): pending for it, its waiters woken,
+/// as [`gex_kernel::proc::ProcTable::post_kernel`] posts. No process's
+/// kill, so not one `note_kill` keeps.
+#[no_mangle]
+pub extern "C" fn k_post_kernel(pid: i32, signo: u32) {
+    if (1..=64).contains(&signo) {
+        procs().post_kernel(pid, signo);
+    }
+}
+
 /// Take everything pending for `pid`, as a bitmask of `1 << (signo - 1)`.
 #[no_mangle]
 pub extern "C" fn k_take_signals(pid: i32) -> u64 {

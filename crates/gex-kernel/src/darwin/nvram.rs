@@ -1908,6 +1908,16 @@ impl Caller for Task {
 /// `clock_get_uptime` in whole seconds, as `safeToSync` takes it.
 pub struct Uptime;
 
+/// The uptime a caller read, for a kernel that keeps no clock of its own
+/// (the global kernel, which the processes of the page tell the time).
+struct Told(i64);
+
+impl Clock for Told {
+    fn uptime_secs(&self) -> i64 {
+        self.0
+    }
+}
+
 impl Clock for Uptime {
     fn uptime_secs(&self) -> i64 {
         i64::from(super::mach::uptime().as_secs() as i32)
@@ -1973,6 +1983,9 @@ pub fn with<R>(f: impl FnOnce(&mut Nvram) -> R) -> Result<R, String> {
 /// Whether the boot made the "options-system" service: `None` when no
 /// NVRAM is modelled.
 pub fn system_service() -> Option<bool> {
+    if let Some(v) = remote_state() {
+        return v;
+    }
     with(|n| n.system_service).ok()
 }
 
@@ -2010,6 +2023,9 @@ pub fn entry(t: &[super::iokit::Node], i: u32) -> Option<Entry> {
 /// The entry's property table as `serializeProperties` writes it for
 /// caller `c`: its keys and their objects in `g`.
 pub fn entry_properties(e: Entry, c: &dyn Caller, g: &mut Graph) -> Result<Vec<(Vec<u8>, Id)>, String> {
+    if remote_state().is_some() {
+        return remote_properties(e, c, g);
+    }
     with(|n| match e {
         Entry::Nvram => dict_entries(g, &n.serialize_properties(c)),
         Entry::Variables(ns) => dict_entries(g, &n.variables_properties(c, &ns)),
@@ -2028,6 +2044,9 @@ fn dict_entries(g: &mut Graph, entries: &[(Vec<u8>, Value, u64)]) -> Vec<(Vec<u8
 
 /// The entry's `copyProperty(name)` for caller `c`: its object in `g`.
 pub fn entry_property(e: Entry, c: &dyn Caller, name: &[u8], g: &mut Graph) -> Result<Option<Id>, String> {
+    if remote_state().is_some() {
+        return remote_property(e, c, name, g);
+    }
     with(|n| match e {
         Entry::Nvram => n.copy_property(c, name).map(|v| value_obj(g, &v)),
         Entry::Variables(ns) => {
@@ -2052,6 +2071,9 @@ pub fn entry_property(e: Entry, c: &dyn Caller, name: &[u8], g: &mut Graph) -> R
 /// service), until one fails; anything else is kIOReturnBadArgument.
 pub fn entry_set_properties(e: Entry, c: &dyn Caller, g: &Graph, obj: Id, clock: &dyn Clock) -> Result<i32, String> {
     let Obj::Dict(entries) = g.get(obj) else { return Ok(ret::BAD_ARGUMENT) };
+    if remote_state().is_some() {
+        return remote_set_properties(e, c, g, obj);
+    }
     let entries = entries.clone();
     with(|n| {
         let mut objects: Vec<(Id, u64)> = Vec::new();
@@ -2133,6 +2155,9 @@ impl crate::syscalls::Kernel {
 
     /// What the NVRAM namespace's medium refused since the last report.
     pub(crate) fn darwin_nvram_take_errors(&mut self) -> Option<String> {
+        if remote_state().is_some() {
+            return remote_take_errors();
+        }
         let e = with(|n| std::mem::take(&mut n.write_errors)).ok()?;
         (!e.is_empty()).then(|| e.join("; "))
     }
@@ -2149,9 +2174,339 @@ impl crate::syscalls::Kernel {
     /// NVRAM modelled no variable could have changed, and there is nothing
     /// to write.
     pub(crate) fn darwin_nvram_halt_restart(&mut self) {
-        let _ = with(|n| n.sync(&Uptime));
+        if remote_state().is_some() {
+            let mut p = super::ipc::wire::Put::default();
+            p.u64(Uptime.uptime_secs() as u64);
+            let _ = ask(super::share::op::NVRAM_SYNC, &p.0);
+        } else {
+            let _ = with(|n| n.sync(&Uptime));
+        }
         self.darwin_nvram_report();
     }
+}
+
+
+/// Where the global kernel holds the system's NVRAM (a process of the
+/// page, [`boot_remote`]): the boot's "options-system" service, or `None`
+/// when that boot modelled no NVRAM. Unset elsewhere: this kernel's own
+/// is the system's.
+static REMOTE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+
+fn remote_state() -> Option<Option<bool>> {
+    REMOTE.get().copied()
+}
+
+/// Whether the system's NVRAM is the global kernel's ([`boot_remote`]).
+pub fn system_held_elsewhere() -> bool {
+    REMOTE.get().is_some()
+}
+
+/// A process of the page boots its view of the system's NVRAM: the
+/// global kernel starts IODTNVRAM over the namespace `image` (its
+/// controller writing to a copy it keeps) with `/chosen` as `chosen`, and
+/// AppleImage4's boot over it with the device tree `tree`, once for the
+/// system (a later process joins what the first boot made, as the
+/// system's one boot of the device made it); this process's IODTNVRAM
+/// entries are the global kernel's from then on. Whether the boot made
+/// the "options-system" service.
+pub fn boot_remote(tree: &[u8], chosen: &[(&str, Vec<u8>)], image: &[u8]) -> Result<Option<bool>, String> {
+    let Some(rm) = super::share::remote() else { return Err("the system's NVRAM through a global kernel, where there is none".into()) };
+    let mut p = super::ipc::wire::Put::default();
+    p.u64(Uptime.uptime_secs() as u64);
+    p.bytes(tree);
+    p.len(chosen.len());
+    for (k, v) in chosen {
+        p.bytes(k.as_bytes());
+        p.bytes(v);
+    }
+    p.bytes(image);
+    let b = super::share::call_read(rm, super::share::op::NVRAM_BOOT, &p.0);
+    let g = &mut super::ipc::wire::Get::new(&b);
+    let r = (|| -> Result<Result<Option<bool>, String>, super::ipc::wire::Bad> {
+        Ok(match g.u8()? {
+            0 => Ok(match g.u8()? {
+                0 => None,
+                1 => Some(false),
+                _ => Some(true),
+            }),
+            _ => Err(String::from_utf8_lossy(&g.bytes()?).into_owned()),
+        })
+    })();
+    let service = match r {
+        Ok(r) => r?,
+        Err(e) => panic!("gex: the global kernel's answer to the NVRAM's boot is not one ({e:?})"),
+    };
+    let _ = REMOTE.set(service);
+    Ok(service)
+}
+
+/// A caller in bytes: whether it is the kernel and an administrator, and
+/// which of the entitlements `verifyPermission` asks for it holds (a bit
+/// each, by their place in [`entitlements_asked`]).
+fn caller_bytes(c: &dyn Caller, p: &mut super::ipc::wire::Put) {
+    let asked = entitlements_asked();
+    assert!(asked.len() <= 64, "more entitlements asked than a caller's mask holds");
+    let mask = asked.iter().enumerate().filter(|(_, e)| c.entitled(e)).fold(0u64, |m, (i, _)| m | 1 << i);
+    p.bool(c.kernel());
+    p.bool(c.admin());
+    p.u64(mask);
+}
+
+/// A caller [`caller_bytes`] carried.
+struct Carried {
+    kernel: bool,
+    admin: bool,
+    mask: u64,
+}
+
+impl Caller for Carried {
+    fn kernel(&self) -> bool {
+        self.kernel
+    }
+    fn admin(&self) -> bool {
+        self.admin
+    }
+    fn entitled(&self, entitlement: &str) -> bool {
+        entitlements_asked().iter().position(|e| *e == entitlement).is_some_and(|i| self.mask & (1 << i) != 0)
+    }
+}
+
+fn caller_of(g: &mut super::ipc::wire::Get<'_>) -> Result<Carried, super::ipc::wire::Bad> {
+    Ok(Carried { kernel: g.bool()?, admin: g.bool()?, mask: g.u64()? })
+}
+
+fn entry_put(e: Entry, p: &mut super::ipc::wire::Put) {
+    match e {
+        Entry::Nvram => p.u8(0),
+        Entry::Variables(ns) => {
+            p.u8(1);
+            p.bytes(&ns);
+        }
+        Entry::Diags => p.u8(2),
+    }
+}
+
+fn entry_get(g: &mut super::ipc::wire::Get<'_>) -> Result<Entry, super::ipc::wire::Bad> {
+    Ok(match g.u8()? {
+        0 => Entry::Nvram,
+        1 => Entry::Variables(g.bytes()?.try_into().map_err(|_| g.bad("an NVRAM namespace's GUID"))?),
+        2 => Entry::Diags,
+        _ => return Err(g.bad("an NVRAM entry")),
+    })
+}
+
+/// An answer that is either what the call gave (`ok`) or why there is no
+/// NVRAM.
+fn answer(r: Result<Vec<u8>, String>) -> Vec<u8> {
+    let mut p = super::ipc::wire::Put::default();
+    match r {
+        Ok(b) => {
+            p.u8(0);
+            p.0.extend_from_slice(&b);
+        }
+        Err(why) => {
+            p.u8(1);
+            p.bytes(why.as_bytes());
+        }
+    }
+    p.0
+}
+
+/// Ask the global kernel `op` with `req`: what it gave, or why there is no
+/// NVRAM.
+fn ask(op: u32, req: &[u8]) -> Result<Vec<u8>, String> {
+    let rm = super::share::remote().expect("a page process's NVRAM through the global kernel");
+    let b = super::share::call_read(rm, op, req);
+    match b.first() {
+        Some(0) => Ok(b[1..].to_vec()),
+        Some(1) => {
+            let g = &mut super::ipc::wire::Get::new(&b[1..]);
+            Err(g.bytes().map(|w| String::from_utf8_lossy(&w).into_owned()).unwrap_or_else(|e| panic!("gex: the global kernel's NVRAM answer is not one ({e:?})")))
+        }
+        _ => panic!("gex: the global kernel's NVRAM answer to call {op} is not one"),
+    }
+}
+
+fn remote_properties(e: Entry, c: &dyn Caller, g: &mut Graph) -> Result<Vec<(Vec<u8>, Id)>, String> {
+    let mut p = super::ipc::wire::Put::default();
+    entry_put(e, &mut p);
+    caller_bytes(c, &mut p);
+    let b = ask(super::share::op::NVRAM_PROPS, &p.0)?;
+    let r = &mut super::ipc::wire::Get::new(&b);
+    let mut out = Vec::new();
+    let n = r.len().unwrap_or_else(|e| panic!("gex: the global kernel's NVRAM properties are not a table ({e:?})"));
+    for _ in 0..n {
+        let (k, v) = match (r.bytes(), r.bytes()) {
+            (Ok(k), Ok(v)) => (k, v),
+            (Err(e), _) | (_, Err(e)) => panic!("gex: the global kernel's NVRAM properties are not a table ({e:?})"),
+        };
+        let (from, id) = super::osserialize::unserialize_binary(&v).unwrap_or_else(|| panic!("gex: the global kernel's NVRAM property {} is not a serialized object", String::from_utf8_lossy(&k)));
+        out.push((k, g.import(&from, id)));
+    }
+    Ok(out)
+}
+
+fn remote_property(e: Entry, c: &dyn Caller, name: &[u8], g: &mut Graph) -> Result<Option<Id>, String> {
+    let mut p = super::ipc::wire::Put::default();
+    entry_put(e, &mut p);
+    caller_bytes(c, &mut p);
+    p.bytes(name);
+    let b = ask(super::share::op::NVRAM_PROP, &p.0)?;
+    if b.is_empty() {
+        return Ok(None);
+    }
+    let (from, id) = super::osserialize::unserialize_binary(&b).unwrap_or_else(|| panic!("gex: the global kernel's NVRAM property {} is not a serialized object", String::from_utf8_lossy(name)));
+    Ok(Some(g.import(&from, id)))
+}
+
+fn remote_set_properties(e: Entry, c: &dyn Caller, g: &Graph, obj: Id) -> Result<i32, String> {
+    let mut p = super::ipc::wire::Put::default();
+    entry_put(e, &mut p);
+    caller_bytes(c, &mut p);
+    p.u64(Uptime.uptime_secs() as u64);
+    p.bytes(&super::osserialize::serialize_binary(g, obj));
+    let b = ask(super::share::op::NVRAM_SET, &p.0)?;
+    Ok(i32::from_le_bytes(b.get(..4).and_then(|s| s.try_into().ok()).expect("the global kernel's NVRAM setProperties result")))
+}
+
+fn remote_take_errors() -> Option<String> {
+    let b = ask(super::share::op::NVRAM_ERRORS, &[]).ok()?;
+    (!b.is_empty()).then(|| String::from_utf8_lossy(&b).into_owned())
+}
+
+/// AppleImage4's write of the ignition failure blob `pairs` (each key and
+/// its data) to the NVRAM for caller `c`, then IODTNVRAM's forced sync:
+/// through the global kernel where it holds the system's NVRAM.
+pub fn set_ignition_failure(c: &dyn Caller, pairs: &[(String, Vec<u8>)]) -> Result<(), String> {
+    if remote_state().is_some() {
+        let mut p = super::ipc::wire::Put::default();
+        caller_bytes(c, &mut p);
+        p.u64(Uptime.uptime_secs() as u64);
+        p.len(pairs.len());
+        for (k, v) in pairs {
+            p.bytes(k.as_bytes());
+            p.bytes(v);
+        }
+        return ask(super::share::op::NVRAM_IGNITION, &p.0).map(|_| ());
+    }
+    set_ignition_failure_here(c, pairs, &Uptime)
+}
+
+fn set_ignition_failure_here(c: &dyn Caller, pairs: &[(String, Vec<u8>)], clock: &dyn Clock) -> Result<(), String> {
+    with(|n| {
+        for (k, v) in pairs {
+            let _ = n.set_property_clocked(c, k.as_bytes(), &Given::Value(Value::Data(v.clone())), None, clock);
+        }
+        let _ = n.set_property_clocked(c, key::FORCE_SYNC_NOW, &Given::Value(Value::Symbol(b"1".to_vec())), None, clock);
+    })
+}
+
+/// An NVRAM call the share channel carried, answered by this kernel,
+/// which holds the system's NVRAM (the global kernel).
+pub(crate) fn serve(op: u32, req: &[u8], out: &mut [u8]) -> i64 {
+    use super::share::op as o;
+    const EINVAL: i64 = 22;
+    let g = &mut super::ipc::wire::Get::new(req);
+    let reply: Vec<u8> = match op {
+        o::NVRAM_BOOT => {
+            let r = (|| -> Result<(i64, Vec<u8>, Vec<(String, Vec<u8>)>, Vec<u8>), super::ipc::wire::Bad> {
+                let now = g.u64()? as i64;
+                let tree = g.bytes()?;
+                let n = g.len()?;
+                let mut chosen = Vec::with_capacity(n);
+                for _ in 0..n {
+                    chosen.push((String::from_utf8_lossy(&g.bytes()?).into_owned(), g.bytes()?));
+                }
+                Ok((now, tree, chosen, g.bytes()?))
+            })();
+            let Ok((now, tree, chosen, image)) = r else { return -EINVAL };
+            let mut p = super::ipc::wire::Put::default();
+            match boot_here(&tree, &chosen, &image, &Told(now)) {
+                Ok(s) => {
+                    p.u8(0);
+                    p.u8(match s {
+                        None => 0,
+                        Some(false) => 1,
+                        Some(true) => 2,
+                    });
+                }
+                Err(why) => {
+                    p.u8(1);
+                    p.bytes(why.as_bytes());
+                }
+            }
+            p.0
+        }
+        o::NVRAM_PROPS => {
+            let (Ok(e), Ok(c)) = (entry_get(g), caller_of(g)) else { return -EINVAL };
+            let mut graph = Graph::default();
+            answer(entry_properties(e, &c, &mut graph).map(|props| {
+                let mut p = super::ipc::wire::Put::default();
+                p.len(props.len());
+                for (k, id) in props {
+                    p.bytes(&k);
+                    p.bytes(&super::osserialize::serialize_binary(&graph, id));
+                }
+                p.0
+            }))
+        }
+        o::NVRAM_PROP => {
+            let (Ok(e), Ok(c), Ok(name)) = (entry_get(g), caller_of(g), g.bytes()) else { return -EINVAL };
+            let mut graph = Graph::default();
+            answer(entry_property(e, &c, &name, &mut graph).map(|v| v.map(|id| super::osserialize::serialize_binary(&graph, id)).unwrap_or_default()))
+        }
+        o::NVRAM_SET => {
+            let (Ok(e), Ok(c), Ok(now), Ok(obj)) = (entry_get(g), caller_of(g), g.u64(), g.bytes()) else { return -EINVAL };
+            let Some((graph, id)) = super::osserialize::unserialize_binary(&obj) else { return -EINVAL };
+            answer(entry_set_properties(e, &c, &graph, id, &Told(now as i64)).map(|r| r.to_le_bytes().to_vec()))
+        }
+        o::NVRAM_ERRORS => answer(with(|n| std::mem::take(&mut n.write_errors).join("; ").into_bytes())),
+        o::NVRAM_SYNC => {
+            let Ok(now) = g.u64() else { return -EINVAL };
+            answer(with(|n| {
+                n.sync(&Told(now as i64));
+                Vec::new()
+            }))
+        }
+        o::NVRAM_IGNITION => {
+            let r = (|| -> Result<(Carried, i64, Vec<(String, Vec<u8>)>), super::ipc::wire::Bad> {
+                let c = caller_of(g)?;
+                let now = g.u64()? as i64;
+                let n = g.len()?;
+                let mut pairs = Vec::with_capacity(n);
+                for _ in 0..n {
+                    pairs.push((String::from_utf8_lossy(&g.bytes()?).into_owned(), g.bytes()?));
+                }
+                Ok((c, now, pairs))
+            })();
+            let Ok((c, now, pairs)) = r else { return -EINVAL };
+            answer(set_ignition_failure_here(&c, &pairs, &Told(now)).map(|()| Vec::new()))
+        }
+        _ => return -EINVAL,
+    };
+    if reply.len() <= out.len() {
+        out[..reply.len()].copy_from_slice(&reply);
+    }
+    reply.len() as i64
+}
+
+/// The system's NVRAM booted here (the global kernel), once: IODTNVRAM's
+/// start over `image` with `/chosen` as the device tree `tree` has it
+/// filled with `chosen`, its controller writing to a copy in memory, then
+/// AppleImage4's boot and its service's start over it. A later call joins
+/// it. Whether the boot made the "options-system" service. `clock` is the
+/// caller's uptime (this kernel keeps none).
+fn boot_here(tree: &[u8], chosen: &[(String, Vec<u8>)], image: &[u8], clock: &dyn Clock) -> Result<Option<bool>, String> {
+    if let State::Running(n) = &*STATE.lock().unwrap_or_else(|e| e.into_inner()) {
+        return Ok(Some(n.system_service));
+    }
+    let mut probe = super::iokit::parse(tree)?;
+    let filled: Vec<(&str, Vec<u8>)> = chosen.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
+    super::iokit::fill_chosen(&mut probe, &filled)?;
+    let medium: Arc<dyn Medium> = Arc::new(MemMedium(std::sync::Mutex::new(image.to_vec())));
+    boot(&chosen_of(&probe), medium)?;
+    super::noncemag::start(&probe, clock)?;
+    Ok(system_service())
 }
 
 #[cfg(test)]

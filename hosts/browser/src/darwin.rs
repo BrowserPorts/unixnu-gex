@@ -181,11 +181,30 @@ fn start(h: &mut Host, path: &str, argv: &[String], envp: &[String]) -> Result<u
             volume_attrs.push((vol, spec));
         }
     }
-    // No Cryptex1 ticket, nonce hash or web device, and no NVRAM image:
-    // the page gives none yet (each needs a medium of the page's).
+    // The web device the system boots as, when the page gives one (its
+    // public files, as gexc's GEX_DARWIN_WEB_DEVICE reads them: its root's
+    // certificate, its identity, its AP ticket when signed, and its NVRAM,
+    // which holds its AP nonce generator and its nonce magazine), with the
+    // Cryptex1 ticket its own; else none, and no NVRAM. Its NVRAM is the
+    // system's, which the global kernel holds from the system's first boot
+    // (`nvram::boot_remote`), its writes kept there.
     use darwin::preboot::{Sources, Ticket};
-    let cryptex1 = Sources { ticket: Ticket::Unset, nonce_hash: None, web_device: None };
-    darwin::boot(tc.as_deref(), sandbox, device_tree.as_deref(), volume_attrs, cryptex1, None).map_err(|e| load(format!("the boot payload: {e}")))?;
+    use darwin::webdevice::files;
+    let device = |name: &str| boot_file(&format!("device/{name}"));
+    let (cryptex1, nvram) = match (device(files::ROOT_CERT), device(files::IDENTITY)) {
+        (None, None) => (Sources { ticket: Ticket::Unset, nonce_hash: None, web_device: None }, None),
+        (Some(root), Some(identity)) => {
+            let Some(image) = device(files::NVRAM) else {
+                return Err(load(format!("the web device's NVRAM ({}), which holds its nonce magazine, is not given", files::NVRAM)));
+            };
+            let w = darwin::webdevice::of_files(root, &identity, None, device(files::AP_TICKET), Some(&image)).map_err(load)?;
+            let size = image.len();
+            let medium: std::sync::Arc<dyn darwin::nvram::Medium> = std::sync::Arc::new(darwin::nvram::MemMedium(std::sync::Mutex::new(image)));
+            (Sources { ticket: Ticket::WebDevice, nonce_hash: None, web_device: Some(w) }, Some(darwin::nvram::Source { medium, size, device: false }))
+        }
+        _ => return Err(load(format!("the web device's {} and {}: one is given without the other", files::ROOT_CERT, files::IDENTITY))),
+    };
+    darwin::boot(tc.as_deref(), sandbox, device_tree.as_deref(), volume_attrs, cryptex1, nvram).map_err(|e| load(format!("the boot payload: {e}")))?;
     // The SEP's inputs, none of which the page gives: what needs the SEP
     // stops and names what is missing.
     darwin::sep::set_inputs(darwin::sep::core::Inputs { sepos: None, seprom: None, device_dir: None }).map_err(load)?;

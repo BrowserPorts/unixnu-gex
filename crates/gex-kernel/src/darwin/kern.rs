@@ -2163,13 +2163,8 @@ impl Kernel {
         }
         let blob = super::img4::ignition_failure_blob();
         let task = self.darwin_nvram_task();
-        let wrote = super::nvram::with(|n| {
-            use super::nvram::{key, Given, Uptime, Value};
-            for (k, v) in super::img4::ignition_failure_nvram(&blob) {
-                let _ = n.set_property_clocked(&task, k.as_bytes(), &Given::Value(Value::Data(v)), None, &Uptime);
-            }
-            let _ = n.set_property_clocked(&task, key::FORCE_SYNC_NOW, &Given::Value(Value::Symbol(b"1".to_vec())), None, &Uptime);
-        });
+        let pairs: Vec<(String, Vec<u8>)> = super::img4::ignition_failure_nvram(&blob).into_iter().map(|(k, v)| (k.to_string(), v)).collect();
+        let wrote = super::nvram::set_ignition_failure(&task, &pairs);
         if let Err(why) = wrote {
             let keys: Vec<String> = super::img4::ignition_failure_nvram(&blob).into_iter().map(|(k, v)| format!("{k} ({} bytes)", v.len())).collect();
             self.darwin_unimplemented(format!("AppleImage4's NVRAM write of the ignition failure blob ({}): IODTNVRAM::setProperties of {}, then its forced sync: {why}", super::img4::ignition_failure_summary(&blob), keys.join(", ")));

@@ -226,6 +226,12 @@ pub fn boot(trust_cache: Option<&[u8]>, sandbox: SandboxProfiles, device_tree: O
             // IODTNVRAM starts over /chosen as the boot left it, before the
             // registry's matching publishes its services.
             match nvram {
+                // A process of the page: the system's NVRAM is the global
+                // kernel's, booted by the system's first boot.
+                Some(src) if share::remote().is_some() => {
+                    let image = src.medium.read(src.size)?;
+                    nvram::boot_remote(t, &chosen, &image)?;
+                }
                 Some(src) => {
                     let mut probe = iokit::parse(t)?;
                     iokit::fill_chosen(&mut probe, &chosen)?;
@@ -233,7 +239,7 @@ pub fn boot(trust_cache: Option<&[u8]>, sandbox: SandboxProfiles, device_tree: O
                     // AppleImage4's boot over the NVRAM (its nonce
                     // magazine read and rolled) and its service's start
                     // (the magazine written as its strategy allows).
-                    noncemag::start(&probe)?;
+                    noncemag::start(&probe, &nvram::Uptime)?;
                 }
                 None => nvram::absent(nvram::NO_IMAGE.into()),
             }

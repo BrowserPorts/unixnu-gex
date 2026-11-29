@@ -3437,10 +3437,17 @@ impl ProcTable {
     /// from the kernel's process, whose group and session are 0, and it
     /// leads neither until it calls `setsid`.
     pub fn darwin_initproc_in_kernel_group(&self) {
-        let mut t = self.lock();
-        if let Some(p) = t.procs.iter_mut().find(|p| p.pid == INIT_PID) {
-            p.pgid = 0;
-            p.sid = 0;
+        {
+            let mut t = self.lock();
+            if let Some(p) = t.procs.iter_mut().find(|p| p.pid == INIT_PID) {
+                p.pgid = 0;
+                p.sid = 0;
+            }
+        }
+        // (in a table that is really somewhere else, the system's record
+        // too, which the other processes' getpgid and getsid read)
+        if self.remote.is_some() {
+            crate::darwin::share::initproc_in_kernel_group();
         }
     }
 

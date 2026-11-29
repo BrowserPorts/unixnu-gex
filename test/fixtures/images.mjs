@@ -365,6 +365,32 @@ export const images = {
         rmSync(`${clone}.missing`, { force: true });
       }
     }
+    // The root's launchd booted as the system's first process (pid 1, the
+    // kernel's mounts alone), with no web device: its console's
+    // libignition lines, the Darwin kernel's reports and its status, which
+    // the page's boot from it must give too (test/darwin/launchd.test.js).
+    {
+      const clone = join(out, '.disk0-run');
+      const cp = spawnSync('cp', ['-c', realpathSync(disk0), clone], { encoding: 'utf8' });
+      if (cp.status !== 0) return `cannot clone ${disk0} beside the work directory (cp -c: ${(cp.stderr || '').trim()}): the work directory must be on the image's APFS volume`;
+      try {
+        copyFileSync(`${disk0}.missing`, `${clone}.missing`);
+        const darwinFree = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith('GEX_DARWIN_')));
+        const t0 = Date.now();
+        const r = spawnSync(gexc, ['run', '--sysroot', root, join(root, 'sbin/launchd')], { encoding: 'utf8', timeout: 600000, env: { ...darwinFree, GEX_DARWIN_BOOT: join(out, 'boot'), GEX_DARWIN_DISK0: clone, GEX_DARWIN_STRICT: '1' } });
+        if (r.error || r.status === null) throw new Error(`gexc run /sbin/launchd: ${r.error?.message ?? `signal ${r.signal}`}`);
+        const lines = r.stderr.split('\n');
+        native.launchd = {
+          status: r.status,
+          ms: Date.now() - t0,
+          ignition: lines.filter((l) => l.startsWith('libignition: ')),
+          unimplemented: lines.filter((l) => l.includes('Darwin: not implemented: ')).map((l) => l.slice(l.indexOf('not implemented: '))),
+        };
+      } finally {
+        rmSync(clone, { force: true });
+        rmSync(`${clone}.missing`, { force: true });
+      }
+    }
     writeFileSync(join(work, 'darwin-dyn.json'), JSON.stringify({ boot: files, native }));
     return null;
   },

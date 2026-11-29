@@ -53,8 +53,18 @@ pub struct Remote {
     /// to the foreground group is exactly this case.
     pub kill_group: extern "C" fn(caller: i32, pgid: i32, signo: u32) -> i32,
     /// A signal the kernel posts to `pid`, with no sender (see
-    /// [`ProcTable::post_kernel`]).
-    pub post_kernel: extern "C" fn(pid: i32, signo: u32),
+    /// [`ProcTable::post_kernel_noted`]), and the reason it carries: the
+    /// `note_len` bytes at `note_at` ([`encode_note`]), none for 0.
+    pub post_kernel: extern "C" fn(pid: i32, signo: u32, note_at: crate::PAddr, note_len: u32),
+    /// [`Remote::kill`], each post carrying the reason the `note_len`
+    /// bytes at `note_at` encode ([`ProcTable::kill_noted`]).
+    pub kill_note: extern "C" fn(caller: i32, target: i32, signo: u32, note_at: crate::PAddr, note_len: u32) -> i32,
+    /// Keep a list of every signal posted to `pid` ([`ProcTable::record_posts`]).
+    pub record_posts: extern "C" fn(pid: i32),
+    /// `pid`'s posts since the last take ([`ProcTable::take_posts_encoded`]),
+    /// into the `cap` bytes at `at`: their length, taken only when it is
+    /// at most `cap`; -1 when it keeps none.
+    pub take_posts: extern "C" fn(pid: i32, at: crate::PAddr, cap: u32) -> i32,
     pub take_signals: extern "C" fn(pid: i32) -> u64,
     /// Of `taken`, the signals `kill` sent (see [`ProcTable::take_kill_senders`]).
     pub take_kill_signals: extern "C" fn(pid: i32, taken: u64) -> u64,
@@ -2635,20 +2645,19 @@ impl ProcTable {
         self.post_kernel_noted(pid, signo, None);
     }
 
-    /// [`ProcTable::post_kernel`], the post carrying `note`. Whether the
-    /// note went with it: a table that is another's (the global kernel's)
-    /// is posted to without one, which the target's kernel takes as a post
-    /// with none (the kernel's own process its sender).
-    pub fn post_kernel_noted(&self, pid: i32, signo: u32, note: Option<crate::signal::Note>) -> bool {
+    /// [`ProcTable::post_kernel`], the post carrying `note`, which goes to
+    /// a table that is another's (the global kernel's) encoded.
+    pub fn post_kernel_noted(&self, pid: i32, signo: u32, note: Option<crate::signal::Note>) {
         if let Some(r) = self.remote {
-            (r.post_kernel)(pid, signo);
-            return note.is_none();
+            let b = note.as_ref().map(encode_note).unwrap_or_default();
+            (r.post_kernel)(pid, signo, b.as_ptr() as usize as crate::PAddr, b.len() as u32);
+            return;
         }
         {
             let mut t = self.lock();
-            let Some(p) = t.procs.iter_mut().find(|p| p.pid == pid) else { return true };
+            let Some(p) = t.procs.iter_mut().find(|p| p.pid == pid) else { return };
             if p.reboot {
-                return true;
+                return;
             }
             if let Some(v) = &mut p.posts {
                 v.push((signo, note));
@@ -2658,7 +2667,6 @@ impl ProcTable {
             p.queue.notify();
         }
         post_signal(&[pid], signo);
-        true
     }
 
     /// `jetsam_do_kill`'s `exit_with_reason(p, W_EXITCODE(0, SIGKILL))`:
@@ -2674,13 +2682,19 @@ impl ProcTable {
             return false;
         }
         p.lexit = true;
-        p.exit_reason = Some(reason);
+        p.exit_reason = Some(std::sync::Arc::clone(&reason));
         p.lterm |= flags;
         p.pending.fetch_or(1u64 << (SIGKILL - 1), Ordering::AcqRel);
         SIGNAL_SEQ.fetch_add(1, Ordering::Release);
         p.queue.notify();
         // exit_with_reason's proc_prepareexit, in the killer's context.
         t.mark_exited(pid);
+        drop(t);
+        // (in a table that is really somewhere else, the system's record
+        // too, which its parent's proc_pidinfo reads)
+        if self.remote.is_some() {
+            crate::darwin::share::exit_reason_set(pid, &reason);
+        }
         true
     }
 
@@ -2701,11 +2715,19 @@ impl ProcTable {
     /// action: `reason` (the thread's) is the process's exit reason unless
     /// its exit has begun already.
     pub fn begin_exit(&self, pid: i32, reason: Option<crate::signal::Note>) {
-        if let Some(p) = self.lock().procs.iter_mut().find(|p| p.pid == pid) {
-            if !p.lexit {
+        let took = match self.lock().procs.iter_mut().find(|p| p.pid == pid) {
+            Some(p) if !p.lexit => {
                 p.lexit = true;
-                p.exit_reason = reason;
+                p.exit_reason = reason.clone();
+                true
             }
+            Some(_) => false,
+            None => true,
+        };
+        // (in a table that is really somewhere else, the system's record
+        // too, which its parent's proc_pidinfo reads)
+        if let (true, true, Some(n)) = (took, self.remote.is_some(), &reason) {
+            crate::darwin::share::exit_reason_set(pid, n);
         }
     }
 
@@ -2921,7 +2943,13 @@ impl ProcTable {
 
     /// `pid`'s `p_exit_reason`, a zombie's too.
     pub fn exit_reason(&self, pid: i32) -> Option<crate::signal::Note> {
-        self.lock().procs.iter().find(|p| p.pid == pid).and_then(|p| p.exit_reason.clone())
+        let here = self.lock().procs.iter().find(|p| p.pid == pid).map(|p| p.exit_reason.clone());
+        match here {
+            Some(r) => r,
+            // Another process of the page's: the system's record.
+            None if self.remote.is_some() => crate::darwin::share::exit_reason_get(pid),
+            None => None,
+        }
     }
 
     /// Add a thread's final times to `pid`'s ended threads'.
@@ -3035,7 +3063,11 @@ impl ProcTable {
     /// kernel ([`crate::signal::ProcSig::raise_noted`]).
     pub fn kill_noted(&self, caller: i32, target: i32, signo: u32, note: Option<crate::signal::Note>) -> Result<usize, Errno> {
         if let Some(r) = self.remote {
-            return errno_or((r.kill)(caller, target, signo)).map(|n| n as usize);
+            let n = match note.as_ref().map(encode_note) {
+                Some(b) => (r.kill_note)(caller, target, signo, b.as_ptr() as usize as crate::PAddr, b.len() as u32),
+                None => (r.kill)(caller, target, signo),
+            };
+            return errno_or(n).map(|n| n as usize);
         }
         if signo > 64 {
             return Err(Errno::EINVAL);
@@ -3251,8 +3283,8 @@ impl ProcTable {
     /// Keep a list of every signal posted to `pid` from now on
     /// ([`ProcTable::take_posts`]).
     pub fn record_posts(&self, pid: i32) {
-        if self.remote.is_some() {
-            return;
+        if let Some(r) = self.remote {
+            return (r.record_posts)(pid);
         }
         if let Some(p) = self.lock().procs.iter_mut().find(|p| p.pid == pid) {
             p.posts.get_or_insert_with(Vec::new);
@@ -3260,12 +3292,37 @@ impl ProcTable {
     }
 
     /// The signals posted to `pid` since the last take, in order, if it
-    /// keeps the list; `None` if it does not (a remote table keeps none).
+    /// keeps the list; `None` if it does not.
     pub fn take_posts(&self, pid: i32) -> Option<Vec<(u32, Option<crate::signal::Note>)>> {
-        if self.remote.is_some() {
-            return None;
+        if let Some(r) = self.remote {
+            let mut buf = vec![0u8; 1024];
+            loop {
+                let n = (r.take_posts)(pid, buf.as_mut_ptr() as usize as crate::PAddr, buf.len() as u32);
+                if n < 0 {
+                    return None;
+                }
+                if n as usize <= buf.len() {
+                    return Some(decode_posts(&buf[..n as usize]));
+                }
+                buf.resize(n as usize, 0);
+            }
         }
         self.lock().procs.iter_mut().find(|p| p.pid == pid).and_then(|p| p.posts.as_mut().map(std::mem::take))
+    }
+
+    /// [`ProcTable::take_posts`] for a process of another memory: its posts
+    /// encoded ([`encode_posts`]), taken only when they fit in `cap` bytes
+    /// (`Err` with their length when not, the list left); `None` when it
+    /// keeps none.
+    pub fn take_posts_encoded(&self, pid: i32, cap: usize) -> Option<Result<Vec<u8>, usize>> {
+        let mut t = self.lock();
+        let posts = t.procs.iter_mut().find(|p| p.pid == pid)?.posts.as_mut()?;
+        let b = encode_posts(posts);
+        if b.len() > cap {
+            return Some(Err(b.len()));
+        }
+        posts.clear();
+        Some(Ok(b))
     }
 
     pub fn take_signals(&self, pid: i32) -> u64 {
@@ -3465,6 +3522,50 @@ impl ProcTable {
 
 /// psignal's `proc_knote(p, NOTE_SIGNAL | signum)` for each process a
 /// signal was posted to, by Darwin's number.
+/// A post's note as bytes for a table in another memory: the reason it
+/// carries ([`crate::darwin::reason::OsReason::encode`]), which every note
+/// is.
+pub fn encode_note(note: &crate::signal::Note) -> Vec<u8> {
+    crate::darwin::reason::note_encode(note).expect("a signal's note carries an os_reason")
+}
+
+/// Posts as bytes ([`ProcTable::take_posts_encoded`]): each one's signal,
+/// its note's length (`u32::MAX` for none) and the note ([`encode_note`]).
+pub fn encode_posts(posts: &[(u32, Option<crate::signal::Note>)]) -> Vec<u8> {
+    let mut b = Vec::new();
+    for (signo, note) in posts {
+        b.extend_from_slice(&signo.to_le_bytes());
+        match note {
+            None => b.extend_from_slice(&u32::MAX.to_le_bytes()),
+            Some(n) => {
+                let e = encode_note(n);
+                b.extend_from_slice(&(e.len() as u32).to_le_bytes());
+                b.extend_from_slice(&e);
+            }
+        }
+    }
+    b
+}
+
+/// The posts [`encode_posts`] encoded; a note it cannot read is none.
+pub fn decode_posts(b: &[u8]) -> Vec<(u32, Option<crate::signal::Note>)> {
+    let mut out = Vec::new();
+    let mut at = 0;
+    while at + 8 <= b.len() {
+        let signo = u32::from_le_bytes(b[at..at + 4].try_into().unwrap());
+        let len = u32::from_le_bytes(b[at + 4..at + 8].try_into().unwrap());
+        at += 8;
+        if len == u32::MAX {
+            out.push((signo, None));
+            continue;
+        }
+        let Some(e) = b.get(at..at + len as usize) else { break };
+        at += len as usize;
+        out.push((signo, crate::darwin::reason::note_decode(e)));
+    }
+    out
+}
+
 fn post_signal(pids: &[i32], signo: u32) {
     let Some(d) = crate::darwin::signal::signal_from_linux(signo) else { return };
     for &pid in pids {

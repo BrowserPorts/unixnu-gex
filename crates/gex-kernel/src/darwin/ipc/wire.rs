@@ -991,7 +991,11 @@ pub(crate) fn serve(op: u32, req: &[u8], out: &mut [u8]) -> Option<i64> {
 /// call's end, a whole table), and the loss is recorded for every process
 /// that takes a table of the system's from here on to report.
 pub fn process_exited(pid: i32) -> bool {
-    mailboxes().retain(|_, (p, _)| *p != pid);
+    // A corpse's task outlives its process: what other tasks leave for it
+    // stays until the corpse ends ([`corpse_ended`]).
+    let kept = super::super::corpse::registered_of(pid);
+    orphans().extend(kept.iter().copied());
+    mailboxes().retain(|k, (p, _)| *p != pid || kept.contains(k));
     let mut t = table();
     if t.held == Some(pid) {
         t.held = None;
@@ -1001,6 +1005,23 @@ pub fn process_exited(pid: i32) -> bool {
         return true;
     }
     false
+}
+
+/// The corpses' tasks whose processes have ended, their mailboxes kept
+/// ([`process_exited`]).
+fn orphans() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<super::TaskKey>> {
+    static O: std::sync::Mutex<std::collections::BTreeSet<super::TaskKey>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
+    O.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Task `task`'s corpse has ended (`task_remove_from_corpse_task_list`):
+/// its mailbox goes, if its process ended before it (a corpse that ends
+/// first leaves its mailbox to its process's end), with what was left in
+/// it since.
+pub(crate) fn corpse_ended(task: super::TaskKey) {
+    if orphans().remove(&task) {
+        mailboxes().remove(&task);
+    }
 }
 
 /// The system's IPC table where the global kernel holds it for the

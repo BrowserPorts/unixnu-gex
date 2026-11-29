@@ -2504,13 +2504,10 @@ impl Kernel {
     }
 
     /// csops' `psignal(pt, SIGKILL)` of process `pid`, its reason this
-    /// process's (`build_signal_reason`), as the sender. A process of the
-    /// page's global kernel is posted to without a reason: said.
-    fn darwin_cs_kill(&mut self, pid: i32) {
+    /// process's (`build_signal_reason`), as the sender.
+    fn darwin_cs_kill(&self, pid: i32) {
         let note = self.darwin_signal_reason(super::signal::dsig::SIGKILL);
-        if !self.procs.post_kernel_noted(pid, signal_to_linux(super::signal::dsig::SIGKILL), Some(note)) {
-            self.darwin_unimplemented(format!("csops' SIGKILL of process {pid} of the page: its exit reason names the kernel's process, not process {} that sent it (the global kernel's post carries no reason)", self.pid));
-        }
+        self.procs.post_kernel_noted(pid, signal_to_linux(super::signal::dsig::SIGKILL), Some(note));
     }
 
     /// `csops_copy_token`: a blob, or a zero header for none; for a buffer

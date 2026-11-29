@@ -880,12 +880,30 @@ fn proc_exit_looking(procs: &crate::proc::ProcTable, pid: i32, p: &super::procin
 /// for `proc_prepareexit`'s record of an ending process (`exit`), its
 /// `ri_proc_exit_abstime` now.
 pub fn crash_record(procs: &crate::proc::ProcTable, pid: i32, p: &super::procinfo::Public, bills: Bills, exit: bool) -> Record {
+    crash_record_looking(procs, pid, p, bills, exit, None)
+}
+
+/// [`crash_record`] made by the crashing process's own kernel, its pages
+/// and counters looked at through `mm`, its map, and `mem`, its memory: in
+/// the page, where its table is the global kernel's and keeps no view of
+/// them.
+pub fn crash_record_here(procs: &crate::proc::ProcTable, pid: i32, p: &super::procinfo::Public, bills: Bills, exit: bool, mm: &crate::mem::Mm, mem: &dyn crate::proc::PeerMem) -> Record {
+    crash_record_looking(procs, pid, p, bills, exit, Some((mm, mem)))
+}
+
+fn crash_record_looking(procs: &crate::proc::ProcTable, pid: i32, p: &super::procinfo::Public, bills: Bills, exit: bool, own: Option<(&crate::mem::Mm, &dyn crate::proc::PeerMem)>) -> Record {
     let mut i = input(procs, pid, p);
-    let looked = footprint_from_outside(procs, pid, p);
+    let looked = match own {
+        Some((mm, mem)) => footprint_through(procs, pid, p, mm, mem),
+        None => footprint_from_outside(procs, pid, p),
+    };
     i.footprint_peaks = looked.as_ref().map(|l| l.peaks);
     i.resident = looked.as_ref().map(|l| l.resident);
     i.footprint = Some(0);
-    i.instructions = instructions_from_outside(procs, pid, p);
+    i.instructions = match own {
+        Some((_, mem)) => instructions_through(procs, pid, p, mem),
+        None => instructions_from_outside(procs, pid, p),
+    };
     i.bills = Some(bills);
     let mut r = gather(&i);
     if exit {

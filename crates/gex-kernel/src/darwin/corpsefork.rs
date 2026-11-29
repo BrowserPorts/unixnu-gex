@@ -363,6 +363,9 @@ impl Kernel {
             let pieces = self.dtask.vm.lock().pieces_at(s, e);
             for (ps, pe, a, off) in pieces {
                 let submap = a.kind == super::vm::kind::SUBMAP;
+                // Nested in the corpse's pmap only where the parent's entry
+                // still uses the nested pmap (vm_map_fork_share's use_pmap).
+                let nested = submap && !a.alt;
                 let how = match a.inherit {
                     _ if submap => Inherit::Copy,
                     super::vm::inherit::SHARE => Inherit::Share,
@@ -375,8 +378,8 @@ impl Kernel {
                 };
                 entries.push((ps, pe, a, how, off));
                 match plan.last_mut() {
-                    Some(l) if l.end == ps && l.how == how && l.own_pmap == !submap => l.end = pe,
-                    _ => plan.push(ForkRange { start: ps, end: pe, how, own_pmap: !submap }),
+                    Some(l) if l.end == ps && l.how == how && l.own_pmap == !nested => l.end = pe,
+                    _ => plan.push(ForkRange { start: ps, end: pe, how, own_pmap: !nested }),
                 }
             }
         }

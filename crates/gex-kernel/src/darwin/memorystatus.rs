@@ -1469,9 +1469,7 @@ impl crate::syscalls::Kernel {
         // memorystatus_dirty_set's psignal, from the process that set it.
         for pid in fx.kill {
             let note = self.darwin_signal_reason(super::signal::dsig::SIGKILL);
-            if !self.procs.post_kernel_noted(pid, super::kern::signal_to_linux(super::signal::dsig::SIGKILL), Some(note)) {
-                self.darwin_unimplemented(format!("memorystatus_dirty_set's SIGKILL of process {pid} of the page: its exit reason names the kernel's process, not process {} that sent it (the global kernel's post carries no reason)", self.pid));
-            }
+            self.procs.post_kernel_noted(pid, super::kern::signal_to_linux(super::signal::dsig::SIGKILL), Some(note));
         }
         if fx.rescheduled {
             for l in self.ipc().links.values() {

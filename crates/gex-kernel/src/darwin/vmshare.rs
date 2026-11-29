@@ -111,7 +111,7 @@ pub enum Inherit {
 }
 
 /// One range of a fork: `[start, end)`, how the child gets it, and whether
-/// its pages are the task's pmap's to enter (not a submap's).
+/// its pages are the task's pmap's to enter (not a nested submap's).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ForkRange {
     pub start: u64,
@@ -230,10 +230,14 @@ pub(crate) fn extract(mm: &mut crate::mem::MemoryMap, ents: &super::vm::Map, sta
 impl Kernel {
     /// `vm_map_fork`'s walk of this (the parent's) map: each mapped range
     /// by its entries' inheritance. A submap (the shared region's) is
-    /// inherited by share as the nested pmap it is (`vm_map_fork_share`);
-    /// here its pages are each task's own mapping of the cache, which the
-    /// child takes as the parent has them. The commpage's alias is the
-    /// runtime's, not the map's, and is left out.
+    /// inherited by share (`vm_map_fork_share`); here its pages are each
+    /// task's own mapping of the cache, which the child takes as the parent
+    /// has them. It is nested in the child's pmap only where the parent's
+    /// entry still uses the nested pmap (`use_pmap`; this kernel has no
+    /// `PMAP_FORK_NEST`): a twig the parent unnested is unnested in the
+    /// child too, its pages entered in the child's pmap as they are
+    /// touched. The commpage's alias is the runtime's, not the map's, and
+    /// is left out.
     pub fn darwin_fork_plan(&self) -> Vec<ForkRange> {
         let (alias, alias_end) = (gex_abi::DARWIN_COMMPAGE_ALIAS, gex_abi::DARWIN_COMMPAGE_ALIAS + (gex_abi::DARWIN_COMMPAGE_END - gex_abi::DARWIN_COMMPAGE_RO));
         let mapped: Vec<(u64, u64)> = self.mem.lock().vmas().iter().map(|v| (v.start, v.end)).filter(|&(s, e)| !(s >= alias && e <= alias_end)).collect();
@@ -241,6 +245,7 @@ impl Kernel {
         for (s, e) in mapped {
             for (ps, pe, a) in self.dtask.vm.pieces(s, e) {
                 let submap = a.kind == kind::SUBMAP;
+                let nested = submap && !a.alt;
                 let how = match a.inherit {
                     _ if submap => Inherit::Copy,
                     inherit::SHARE => Inherit::Share,
@@ -248,8 +253,8 @@ impl Kernel {
                     _ => Inherit::Copy,
                 };
                 match out.last_mut() {
-                    Some(l) if l.end == ps && l.how == how && l.own_pmap == !submap => l.end = pe,
-                    _ => out.push(ForkRange { start: ps, end: pe, how, own_pmap: !submap }),
+                    Some(l) if l.end == ps && l.how == how && l.own_pmap == !nested => l.end = pe,
+                    _ => out.push(ForkRange { start: ps, end: pe, how, own_pmap: !nested }),
                 }
             }
         }
@@ -629,6 +634,25 @@ mod tests {
         k.dtask.vm.update(base + 2 * P, base + 4 * P, |a| a.inherit = inherit::NONE);
         k.dtask.vm.update(base + 5 * P, base + 6 * P, |a| a.kind = kind::SUBMAP);
         let plan = k.darwin_fork_plan();
+        // A twig unnested (vm_map_clip_unnest: use_pmap false) is not
+        // nested in the child either: its pages are the child's pmap's to
+        // enter.
+        let mut unnested = Kernel::new(0x1000, 0x10000, "/prog".into());
+        unnested.darwin = true;
+        unnested.darwin_use_pages();
+        {
+            let mut mm = unnested.mem.lock();
+            mm.set_high_arena(gex_abi::DARWIN_GUEST_FLOOR, gex_abi::LIMIT64);
+            let anon = crate::mem::flags::PRIVATE | crate::mem::flags::ANONYMOUS | crate::mem::flags::FIXED;
+            mm.mmap(base, 2 * P, 3, anon, "").unwrap();
+        }
+        unnested.dtask.vm.enter_anon(base, base + 2 * P, Attrs::default(), false);
+        unnested.dtask.vm.update(base, base + 2 * P, |a| a.kind = kind::SUBMAP);
+        unnested.dtask.vm.update(base + P, base + 2 * P, |a| a.alt = true);
+        assert_eq!(
+            unnested.darwin_fork_plan(),
+            [ForkRange { start: base, end: base + P, how: Inherit::Copy, own_pmap: false }, ForkRange { start: base + P, end: base + 2 * P, how: Inherit::Copy, own_pmap: true }]
+        );
         let want = [
             ForkRange { start: base, end: base + P, how: Inherit::Copy, own_pmap: true },
             ForkRange { start: base + P, end: base + 2 * P, how: Inherit::Share, own_pmap: true },

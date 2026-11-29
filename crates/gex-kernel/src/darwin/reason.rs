@@ -308,6 +308,63 @@ pub fn of(note: &Note) -> Option<Arc<OsReason>> {
     Arc::clone(note).downcast::<OsReason>().ok()
 }
 
+impl OsReason {
+    /// The reason as bytes, for a process table in another memory (the
+    /// page's global kernel): its namespace, code and flags, then its
+    /// buffer's state ([`Kcdata::parts`]), if it has one.
+    pub fn encode(&self) -> Vec<u8> {
+        let mut b = Vec::with_capacity(32);
+        b.extend_from_slice(&self.namespace.to_le_bytes());
+        b.extend_from_slice(&self.code.to_le_bytes());
+        b.extend_from_slice(&self.flags.to_le_bytes());
+        match &self.kcd {
+            None => b.push(0),
+            Some(k) => {
+                let (buf, end, length, flags) = k.parts();
+                b.push(1);
+                b.extend_from_slice(&(end as u32).to_le_bytes());
+                b.extend_from_slice(&(length as u32).to_le_bytes());
+                b.extend_from_slice(&flags.to_le_bytes());
+                b.extend_from_slice(buf);
+            }
+        }
+        b
+    }
+
+    /// A reason as [`OsReason::encode`] gave it; none for bytes it does not
+    /// give.
+    pub fn decode(b: &[u8]) -> Option<OsReason> {
+        let u32_at = |o: usize| b.get(o..o + 4).map(|s| u32::from_le_bytes(s.try_into().unwrap()));
+        let u64_at = |o: usize| b.get(o..o + 8).map(|s| u64::from_le_bytes(s.try_into().unwrap()));
+        let (namespace, code, flags) = (u32_at(0)?, u64_at(4)?, u64_at(12)?);
+        let kcd = match *b.get(20)? {
+            0 if b.len() == 21 => None,
+            1 => {
+                let (end, length) = (u32_at(21)? as usize, u32_at(25)? as usize);
+                let kflags = u16::from_le_bytes(b.get(29..31)?.try_into().unwrap());
+                let buf = b.get(31..)?;
+                if buf.len() != length || length > BUFFER_MAX_SIZE as usize {
+                    return None;
+                }
+                Some(Kcdata::from_parts(buf.to_vec(), end, length, kflags)?)
+            }
+            _ => return None,
+        };
+        Some(OsReason { namespace, code, flags, kcd })
+    }
+}
+
+/// A note's reason as bytes ([`OsReason::encode`]); none for a note that
+/// carries no reason.
+pub fn note_encode(note: &Note) -> Option<Vec<u8>> {
+    note.downcast_ref::<OsReason>().map(OsReason::encode)
+}
+
+/// A note of the reason `b` encodes ([`OsReason::decode`]).
+pub fn note_decode(b: &[u8]) -> Option<Note> {
+    OsReason::decode(b).map(|r| Arc::new(r) as Note)
+}
+
 /// `kernproc`'s pid and `p_name` ("kernel_task", `process_name`'s strlcpy).
 pub fn kernproc() -> (i32, [u8; P_NAME_LEN]) {
     let mut n = [0u8; P_NAME_LEN];
@@ -500,5 +557,43 @@ mod tests {
     fn a_buffer_too_small_for_its_begin_item_is_none() {
         assert!(Kcdata::alloc_init(BUFFER_BEGIN_OS_REASON, 31, 0).is_none());
         assert!(Kcdata::alloc_init(BUFFER_BEGIN_OS_REASON, 32, 0).is_some());
+    }
+
+    /// What crosses to the page's global kernel and back is the reason:
+    /// its namespace, code, flags and buffer, the buffer's room and end
+    /// as they were (an item added after reads the same).
+    #[test]
+    fn a_reason_comes_back_from_its_bytes_whole() {
+        let mut name = [0u8; P_NAME_LEN];
+        name[..6].copy_from_slice(b"sender");
+        let mut r = OsReason::signal(15, 7, &name, None);
+        r.flags = flag::NO_CRASH_REPORT | flag::FROM_USERSPACE;
+        let back = OsReason::decode(&r.encode()).expect("its bytes");
+        assert_eq!((back.namespace, back.code, back.flags), (r.namespace, r.code, r.flags));
+        assert_eq!(back.data(), r.data());
+        assert_eq!(back.encode(), r.encode());
+        let bare = OsReason::new(ns::JETSAM, JETSAM_REASON_MEMORY_PERPROCESSLIMIT);
+        let back = OsReason::decode(&bare.encode()).expect("its bytes");
+        assert_eq!((back.namespace, back.code, back.flags, back.data().len()), (ns::JETSAM, 7, 0, 0));
+        // Bytes no reason gives.
+        assert!(OsReason::decode(&[0; 20]).is_none());
+        let mut cut = r.encode();
+        cut.pop();
+        assert!(OsReason::decode(&cut).is_none());
+    }
+
+    /// The posts of a process of the page, through the global kernel: each
+    /// signal in order, with its reason or none.
+    #[test]
+    fn posts_come_back_in_order_with_their_reasons() {
+        let mut name = [0u8; P_NAME_LEN];
+        name[..3].copy_from_slice(b"one");
+        let note: Note = Arc::new(OsReason::signal(9, 3, &name, None));
+        let posts = vec![(14, None), (9, Some(Arc::clone(&note))), (14, None)];
+        let back = crate::proc::decode_posts(&crate::proc::encode_posts(&posts));
+        assert_eq!(back.iter().map(|(s, n)| (*s, n.is_some())).collect::<Vec<_>>(), vec![(14, false), (9, true), (14, false)]);
+        let r = of(back[1].1.as_ref().unwrap()).unwrap();
+        assert_eq!((r.namespace, r.code), (ns::SIGNAL, 9));
+        assert_eq!(r.data(), of(&note).unwrap().data());
     }
 }

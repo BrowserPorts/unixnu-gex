@@ -150,6 +150,18 @@ impl Kcdata {
     pub fn bytes(&self) -> &[u8] {
         &self.buf
     }
+
+    /// Its state, for a copy in another memory ([`Kcdata::from_parts`]):
+    /// the allocation, `kcd_addr_end`'s offset, `kcd_length`, `kcd_flags`.
+    pub fn parts(&self) -> (&[u8], usize, usize, u16) {
+        (&self.buf, self.end, self.length, self.flags)
+    }
+
+    /// A buffer as [`Kcdata::parts`] gave it; none for parts no buffer
+    /// has (an end past the allocation, a length not the allocation's).
+    pub fn from_parts(buf: Vec<u8>, end: usize, length: usize, flags: u16) -> Option<Kcdata> {
+        (length == buf.len() && end + ITEM <= length).then_some(Kcdata { buf, end, length, flags })
+    }
 }
 
 /// The items of a kcdata buffer, in order, up to its end marker: (type,

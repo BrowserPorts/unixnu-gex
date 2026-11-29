@@ -674,6 +674,12 @@ pub(crate) fn task_end(k: &mut gex_kernel::syscalls::Kernel) {
     if k.darwin {
         k.darwin_task_terminate();
         k.close_all_fds();
+        // A corpse's task outlives its process: its kernel, which lives
+        // while the thread-call Worker does, is kept for it, and that Worker
+        // serves it once the end is published ([`exit_published`]).
+        if gex_kernel::darwin::corpse::hold_here(k) {
+            CORPSE.store(CORPSE_KEPT, std::sync::atomic::Ordering::Release);
+        }
         // proc_exit's stash of its usage in p_ru, which its parent's wait
         // adds to its own, as the native host's end of it makes it (its
         // table's end is the global kernel's, which has no record of it).
@@ -800,6 +806,28 @@ fn rung() {
     }
 }
 
+/// Whether this process's task became a corpse its kernel keeps past the
+/// process's end ([`task_end`]): [`CORPSE_NONE`], kept, or kept with its
+/// last thread's work done.
+static CORPSE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(CORPSE_NONE);
+const CORPSE_NONE: u8 = 0;
+const CORPSE_KEPT: u8 = 1;
+const CORPSE_NOTIFIED: u8 = 2;
+/// The process's end is published ([`exit_published`]).
+static PUBLISHED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The process's end is published (`proc_exit` is done): a corpse its task
+/// became has its last thread's work to do, which the thread-call Worker
+/// does ([`gex_darwin_thread_calls`]), as the native host's
+/// `corpse::exited` follows the end's publication.
+pub(crate) fn exit_published() {
+    use std::sync::atomic::Ordering;
+    PUBLISHED.store(true, Ordering::Release);
+    if CORPSE.load(Ordering::Acquire) != CORPSE_NONE {
+        rung();
+    }
+}
+
 /// At a Darwin program's exec, before anything is armed: the thread calls
 /// are the page's to run when it can start their Worker, and reported as
 /// never run otherwise (`darwin_thread_calls_unrun`), as is the commpage's
@@ -817,6 +845,9 @@ fn calls_init(k: &mut gex_kernel::syscalls::Kernel) {
     gex_kernel::darwin::timer::set_bell_queue(CALLS_Q.load(Ordering::Acquire));
     gex_kernel::darwin::timer::set_ring_hook(rung);
     gex_kernel::darwin::timer::set_host_runs_thread_calls();
+    // A corpse's task is kept past its process's end, its kernel served by
+    // the thread-call Worker until the corpse ends ([`task_end`]).
+    gex_kernel::darwin::corpse::set_host_keeps_corpses();
 }
 
 /// What the pipe watch looks at, in a word: its knotes and the process's
@@ -883,12 +914,46 @@ pub extern "C" fn gex_darwin_thread_calls() -> u32 {
     let mut woken = false;
     loop {
         let seq = unsafe { k_ws_seq(slot) };
-        if exited() || EXEC_GEN.load(Ordering::Acquire) != gen || bell.closed() {
+        if EXEC_GEN.load(Ordering::Acquire) != gen || bell.closed() {
             break;
         }
-        // The commpage, every quantum (the native host's tick thread).
+        // The process has ended. A corpse its task became outlives it: once
+        // the end is published its last thread's work is done
+        // (`corpse::exited`), and its thread calls run, the requests other
+        // tasks make of its ports and its notification's progress, until it
+        // ends, as the native host's thread-call thread runs while the
+        // corpse keeps its kernel.
+        let ended = exited();
+        if ended {
+            match CORPSE.load(Ordering::Acquire) {
+                CORPSE_NONE => break,
+                CORPSE_KEPT => {
+                    if !PUBLISHED.load(Ordering::Acquire) {
+                        // Until the end is published ([`exit_published`]).
+                        unsafe { k_ws_park(slot, seq, -1) };
+                        continue;
+                    }
+                    let kept = with_exec_lock(|h| {
+                        gex_kernel::darwin::corpse::exited_here(&mut h.kernel, &mut guest());
+                        self::woken(&mut h.kernel);
+                        h.kernel.darwin_corpse_kept()
+                    });
+                    CORPSE.store(CORPSE_NOTIFIED, Ordering::Release);
+                    if !kept {
+                        break;
+                    }
+                    // What it sent may be answered already.
+                    woken = true;
+                }
+                // Its thread calls ended it.
+                _ if !with_exec_lock(|h| h.kernel.darwin_corpse_kept()) => break,
+                _ => {}
+            }
+        }
+        // The commpage, every quantum (the native host's tick thread), while
+        // the process runs.
         let now = Instant::now();
-        if now >= next_tick {
+        if !ended && now >= next_tick {
             commpage::tick(&mut guest(), mach::absolute_time());
             next_tick = Instant::now() + commpage::QUANTUM;
         }
@@ -909,7 +974,8 @@ pub extern "C" fn gex_darwin_thread_calls() -> u32 {
             seen = Some(bell.generation());
             woken = false;
             let out = with_exec_lock(|h| {
-                if exited() {
+                // An ended process's, only while a corpse keeps its kernel.
+                if exited() && !h.kernel.darwin_corpse_kept() {
                     return None;
                 }
                 let next = h.kernel.darwin_thread_calls(&mut guest());
@@ -938,11 +1004,17 @@ pub extern "C" fn gex_darwin_thread_calls() -> u32 {
             // The program's first instruction waits for this.
             let _ = CALLS.compare_exchange(CALLS_TAKEN, CALLS_UP, Ordering::AcqRel, Ordering::Acquire);
         }
-        // Asleep until the next of these, or a notify.
+        // Asleep until the next of these, or a notify (a corpse's: only a
+        // notify, its thread calls arming nothing).
         let now = Instant::now();
         let polled = pipes.load(Ordering::Acquire) >> 32 != 0 || unqueued;
-        let until = [Some(next_tick), next_call, if polled { next_poll } else { None }].into_iter().flatten().min().expect("the next tick");
-        let ns = if until > now { (until - now).as_nanos().min(i64::MAX as u128) as i64 } else { 0 };
+        let tick = if ended { None } else { Some(next_tick) };
+        let until = [tick, next_call, if polled { next_poll } else { None }].into_iter().flatten().min();
+        let ns = match until {
+            Some(until) if until > now => (until - now).as_nanos().min(i64::MAX as u128) as i64,
+            Some(_) => 0,
+            None => -1,
+        };
         // On the word as it was sampled before the look above: a ring, a
         // change or a notify since then ends the sleep at once.
         let r = unsafe { k_ws_park(slot, seq, ns) };

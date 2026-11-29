@@ -12971,6 +12971,8 @@ fn end_process_once(home: &sigs::Home, code: i32) {
         }
     }
     release_wakes();
+    // A Darwin process's thread-call Worker out of the kernel first.
+    darwin::calls_quiet();
     // The status last, so a parent's `wait4` finds the descriptors closed.
     publish_exit(pid, code);
     // Nothing to hand the stack to: other processes are other Workers already

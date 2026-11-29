@@ -386,6 +386,41 @@ export const images = {
           ignition: lines.filter((l) => l.startsWith('libignition: ')),
           unimplemented: lines.filter((l) => l.includes('Darwin: not implemented: ')).map((l) => l.slice(l.indexOf('not implemented: '))),
         };
+        // And as the web device GEX_TEST_WEB_DEVICE names (the one the disk0
+        // image was made for), when one is: its public files for the page
+        // (darwin-dyn/device), and gexc's boot on a copy of the device,
+        // whose NVRAM gexc writes in place.
+        const dev = process.env.GEX_TEST_WEB_DEVICE;
+        if (dev && existsSync(join(dev, 'device.plist'))) {
+          mkdirSync(join(out, 'device'), { recursive: true });
+          const device = [];
+          for (const f of ['root.der', 'device.plist', 'apticket.der', 'nvram.bin']) {
+            if (!existsSync(join(dev, f))) continue;
+            copyFileSync(join(dev, f), join(out, 'device', f));
+            device.push(f);
+          }
+          const copy = join(out, '.device-run');
+          rmSync(copy, { recursive: true, force: true });
+          execFileSync('cp', ['-R', dev, copy]);
+          rmSync(clone, { force: true });
+          const again = spawnSync('cp', ['-c', realpathSync(disk0), clone], { encoding: 'utf8' });
+          if (again.status !== 0) return `cannot clone ${disk0} beside the work directory (cp -c: ${(again.stderr || '').trim()})`;
+          try {
+            const t1 = Date.now();
+            const d = spawnSync(gexc, ['run', '--sysroot', root, join(root, 'sbin/launchd')], { encoding: 'utf8', timeout: 900000, env: { ...darwinFree, GEX_DARWIN_BOOT: join(out, 'boot'), GEX_DARWIN_DISK0: clone, GEX_DARWIN_STRICT: '1', GEX_DARWIN_WEB_DEVICE: copy, GEX_DARWIN_CRYPTEX1_TICKET: 'web-device' } });
+            if (d.error || d.status === null) throw new Error(`gexc run /sbin/launchd as the web device: ${d.error?.message ?? `signal ${d.signal}`}`);
+            const dl = d.stderr.split('\n');
+            native.launchdDevice = {
+              device,
+              status: d.status,
+              ms: Date.now() - t1,
+              ignition: dl.filter((l) => l.startsWith('libignition: ')),
+              unimplemented: dl.filter((l) => l.includes('Darwin: not implemented: ')).map((l) => l.slice(l.indexOf('not implemented: '))),
+            };
+          } finally {
+            rmSync(copy, { recursive: true, force: true });
+          }
+        }
       } finally {
         rmSync(clone, { force: true });
         rmSync(`${clone}.missing`, { force: true });

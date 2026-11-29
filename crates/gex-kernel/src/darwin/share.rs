@@ -221,6 +221,22 @@ pub mod op {
     /// session ([`crate::proc::ProcTable::darwin_initproc_in_kernel_group`]):
     /// no request.
     pub const INITPROC_GROUP: u32 = 75;
+    /// The system's NVRAM, which the global kernel holds for the processes
+    /// of the page ([`super::super::nvram::serve`]): its boot (once for
+    /// the system), an entry's properties, one property, a setProperties,
+    /// the medium's refusals, AppleImage4's ignition failure write, and the
+    /// running magazine's cryptex1 boot nonce hash
+    /// ([`super::super::noncemag::serve_hash`]).
+    pub const NVRAM_BOOT: u32 = 76;
+    pub const NVRAM_PROPS: u32 = 77;
+    pub const NVRAM_PROP: u32 = 78;
+    pub const NVRAM_SET: u32 = 79;
+    pub const NVRAM_ERRORS: u32 = 80;
+    pub const NVRAM_IGNITION: u32 = 81;
+    pub const NONCE_HASH: u32 = 82;
+    /// IODTNVRAM's sync of the system's NVRAM at a halt or restart: the
+    /// request the caller's uptime.
+    pub const NVRAM_SYNC: u32 = 83;
 }
 
 /// Pid 1, Darwin's first process, in the kernel's group and session in
@@ -1037,6 +1053,8 @@ pub fn serve(op: u32, req: &[u8], out: &mut [u8]) -> i64 {
         }
         op::SYSTEM_STRING => super::sysctl::serve_string(req, out),
         op::CORPSE_GATE => super::corpse::serve_gate(req, out),
+        op::NVRAM_BOOT | op::NVRAM_PROPS | op::NVRAM_PROP | op::NVRAM_SET | op::NVRAM_ERRORS | op::NVRAM_IGNITION | op::NVRAM_SYNC => super::nvram::serve(op, req, out),
+        op::NONCE_HASH => super::noncemag::serve_hash(out),
         op::INITPROC_GROUP => {
             let Some(p) = system_procs() else { return -EINVAL };
             p.darwin_initproc_in_kernel_group();

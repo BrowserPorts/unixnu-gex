@@ -68,6 +68,12 @@ const ARCHES = { x86: 'x86', aarch64: 'aarch64' };
  *  gexc reads them from GEX_DARWIN_BOOT (hosts/native/src/lib.rs). */
 const DARWIN_BOOT = ['TrustCache', 'sandbox_profile.bin', 'sandbox_builtin.bin', 'sandbox_protobox.bin', 'DeviceTree', 'img4_anchor.der', 'SystemVolume.attrs'];
 
+/** The web device's public files the system boots as (`darwin.device`), as
+ *  gexc reads them from GEX_DARWIN_WEB_DEVICE: its root's certificate, its
+ *  identity, its AP ticket (when signed) and its NVRAM. Its private keys and
+ *  UIDs are the tools' and never the page's. */
+const DARWIN_DEVICE = ['root.der', 'device.plist', 'apticket.der', 'nvram.bin'];
+
 /** ELF's machine numbers of 64-bit programs, as the guest's are built for them. */
 const EM = { 62: 'x86', 183: 'aarch64' };
 
@@ -223,7 +229,7 @@ export class System extends EventTarget {
    * apart from other names' on the same page. `debug`: the runtime's switches,
    * `{name: value}` as gex's test pages take `?name=value`; unstable, for
    * debugging only. `darwin`: what a Darwin program the system runs boots
-   * on, `{ boot, strict }`: `boot` the boot payload's files by name
+   * on, `{ boot, strict, disk0, device }`: `boot` the boot payload's files by name
    * (`TrustCache`, `sandbox_profile.bin`, `sandbox_builtin.bin`,
    * `sandbox_protobox.bin`, `DeviceTree`, `img4_anchor.der`,
    * `SystemVolume.attrs`; bytes, a Blob or a URL each, a file left out is
@@ -235,6 +241,11 @@ export class System extends EventTarget {
    * server must answer them), never copied; `missing` what its build
    * reported missing (its `.missing`: the text as a string, or bytes, a
    * Blob or a URL of it; none left out). What the system writes to it stays in the page.
+   * `device`, the web device the system boots as, as gexc takes it from
+   * GEX_DARWIN_WEB_DEVICE with GEX_DARWIN_CRYPTEX1_TICKET=web-device: its
+   * public files by name (`root.der`, `device.plist`, `apticket.der` when
+   * signed, `nvram.bin`; bytes, a Blob or a URL each). Its NVRAM's writes
+   * stay in the page.
    */
   constructor({ baseUrl, units, xcache = false, arch, mem64 = false, darwin, debug = {} } = {}) {
     super();
@@ -243,8 +254,14 @@ export class System extends EventTarget {
     }
     if (arch !== undefined && !ARCHES[arch]) throw new TypeError(`System: arch is one of ${Object.keys(ARCHES).join(', ')}`);
     if (darwin !== undefined) {
-      if (typeof darwin !== 'object' || darwin === null) throw new TypeError('System: darwin is { boot, strict, disk0 }');
-      for (const k of Object.keys(darwin)) if (!['boot', 'strict', 'disk0'].includes(k)) throw new TypeError(`System: darwin has no option ${k}`);
+      if (typeof darwin !== 'object' || darwin === null) throw new TypeError('System: darwin is { boot, strict, disk0, device }');
+      for (const k of Object.keys(darwin)) if (!['boot', 'strict', 'disk0', 'device'].includes(k)) throw new TypeError(`System: darwin has no option ${k}`);
+      if (darwin.device !== undefined) {
+        if (typeof darwin.device !== 'object' || darwin.device === null) throw new TypeError('System: darwin.device is the web device\'s public files, { name: bytes }');
+        for (const name of Object.keys(darwin.device)) {
+          if (!DARWIN_DEVICE.includes(name)) throw new TypeError(`System: darwin.device has no file ${name} (${DARWIN_DEVICE.join(', ')})`);
+        }
+      }
       if (darwin.disk0 !== undefined) {
         const d = darwin.disk0;
         if (typeof d !== 'object' || d === null || !(typeof d.url === 'string' || d.url instanceof URL)) throw new TypeError('System: darwin.disk0 is { url, missing }, url the image\'s');
@@ -285,7 +302,7 @@ export class System extends EventTarget {
       mem64: !!mem64,
       xcache: typeof xcache === 'string' && xcache ? xcache : !!xcache,
       arch: arch === undefined ? undefined : ARCHES[arch],
-      darwin: darwin && { boot: { ...darwin.boot }, strict: !!darwin.strict, disk0: darwin.disk0 && { ...darwin.disk0 } },
+      darwin: darwin && { boot: { ...darwin.boot }, strict: !!darwin.strict, disk0: darwin.disk0 && { ...darwin.disk0 }, device: darwin.device && { ...darwin.device } },
       debug: { ...debug },
     };
     // The page's mounts and host calls: over shared memory, or in the
@@ -599,12 +616,15 @@ export class System extends EventTarget {
     const d = this.#opts.darwin;
     if (!d) return null;
     const boot = {};
-    for (const [name, src] of Object.entries(d.boot)) {
-      const b = await bytesOf(src, `darwin.boot.${name}`);
+    const put = async (name, src, what) => {
+      const b = await bytesOf(src, what);
       const shared = new Uint8Array(new SharedArrayBuffer(b.length));
       shared.set(b);
       boot[name] = shared;
-    }
+    };
+    for (const [name, src] of Object.entries(d.boot)) await put(name, src, `darwin.boot.${name}`);
+    // The web device's, beside them under device/ (darwin.rs `start`).
+    for (const [name, src] of Object.entries(d.device ?? {})) await put(`device/${name}`, src, `darwin.device.${name}`);
     return { boot, strict: d.strict };
   }
 

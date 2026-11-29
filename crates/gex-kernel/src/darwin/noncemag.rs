@@ -783,11 +783,12 @@ impl Storage for NvramStorage<'_> {
 static RUNNING: std::sync::Mutex<Option<Result<Magazine, String>>> = std::sync::Mutex::new(None);
 
 /// AppleImage4's boot and its service's start over the running NVRAM
-/// (`super::nvram::with`) and the device tree `t`: the magazine read and
-/// rolled, then uncorked. Without NVRAM the magazine is not had.
-pub fn start(t: &dyn Tree) -> Result<(), String> {
+/// (`super::nvram::with`) and the device tree `t`, at the uptime `clock`
+/// reads: the magazine read and rolled, then uncorked. Without NVRAM the
+/// magazine is not had.
+pub fn start(t: &dyn Tree, clock: &dyn super::nvram::Clock) -> Result<(), String> {
     let r = super::nvram::with(|nv| -> Result<Magazine, Fail> {
-        let mut st = NvramStorage { nv, clock: &super::nvram::Uptime };
+        let mut st = NvramStorage { nv, clock };
         let mut random = |b: &mut [u8]| -> Result<(), String> {
             crate::vfs::devfs::fill_random(b);
             Ok(())
@@ -810,6 +811,10 @@ pub fn start(t: &dyn Tree) -> Result<(), String> {
 /// The running magazine's cryptex1 boot nonce hash, as the BOOT policy
 /// makes it; `None` when AppleImage4 has not booted over an NVRAM.
 pub fn running_cryptex1_boot_hash() -> Option<Result<Vec<u8>, Fail>> {
+    // (where the global kernel holds the system's NVRAM, its magazine's)
+    if super::nvram::system_held_elsewhere() {
+        return remote_hash();
+    }
     let g = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
     match &*g {
         None => None,
@@ -838,6 +843,54 @@ pub fn next_boot_cryptex1_slot(image: &[u8], t: &dyn Tree) -> Result<Slot, Fail>
         )));
     }
     Ok(m.slots[CRYPTEX1_BOOT])
+}
+
+
+/// [`running_cryptex1_boot_hash`] from the global kernel, which holds the
+/// system's NVRAM and magazine for the processes of the page.
+fn remote_hash() -> Option<Result<Vec<u8>, Fail>> {
+    let rm = super::share::remote().expect("the magazine's hash through the global kernel");
+    let b = super::share::call_read(rm, super::share::op::NONCE_HASH, &[]);
+    let g = &mut super::ipc::wire::Get::new(&b);
+    let r = (|| -> Result<Option<Result<Vec<u8>, Fail>>, super::ipc::wire::Bad> {
+        Ok(match g.u8()? {
+            0 => None,
+            1 => Some(Ok(g.bytes()?)),
+            2 => Some(Err(Fail::Code(g.u32()? as i32))),
+            3 => Some(Err(Fail::Panic(String::from_utf8_lossy(&g.bytes()?).into_owned()))),
+            _ => Some(Err(Fail::Unmodelled(String::from_utf8_lossy(&g.bytes()?).into_owned()))),
+        })
+    })();
+    r.unwrap_or_else(|e| panic!("gex: the global kernel's magazine hash is not one ({e:?})"))
+}
+
+/// The global kernel's answer to [`running_cryptex1_boot_hash`] for a
+/// process of the page ([`super::share::op::NONCE_HASH`]).
+pub(crate) fn serve_hash(out: &mut [u8]) -> i64 {
+    let mut p = super::ipc::wire::Put::default();
+    match running_cryptex1_boot_hash() {
+        None => p.u8(0),
+        Some(Ok(h)) => {
+            p.u8(1);
+            p.bytes(&h);
+        }
+        Some(Err(Fail::Code(c))) => {
+            p.u8(2);
+            p.u32(c as u32);
+        }
+        Some(Err(Fail::Panic(w))) => {
+            p.u8(3);
+            p.bytes(w.as_bytes());
+        }
+        Some(Err(Fail::Unmodelled(w))) => {
+            p.u8(4);
+            p.bytes(w.as_bytes());
+        }
+    }
+    if p.0.len() <= out.len() {
+        out[..p.0.len()].copy_from_slice(&p.0);
+    }
+    p.0.len() as i64
 }
 
 #[cfg(test)]

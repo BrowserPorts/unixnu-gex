@@ -181,11 +181,30 @@ fn start(h: &mut Host, path: &str, argv: &[String], envp: &[String]) -> Result<u
             volume_attrs.push((vol, spec));
         }
     }
-    // No Cryptex1 ticket, nonce hash or web device, and no NVRAM image:
-    // the page gives none yet (each needs a medium of the page's).
+    // The web device the system boots as, when the page gives one (its
+    // public files, as gexc's GEX_DARWIN_WEB_DEVICE reads them: its root's
+    // certificate, its identity, its AP ticket when signed, and its NVRAM,
+    // which holds its AP nonce generator and its nonce magazine), with the
+    // Cryptex1 ticket its own; else none, and no NVRAM. Its NVRAM is the
+    // system's, which the global kernel holds from the system's first boot
+    // (`nvram::boot_remote`), its writes kept there.
     use darwin::preboot::{Sources, Ticket};
-    let cryptex1 = Sources { ticket: Ticket::Unset, nonce_hash: None, web_device: None };
-    darwin::boot(tc.as_deref(), sandbox, device_tree.as_deref(), volume_attrs, cryptex1, None).map_err(|e| load(format!("the boot payload: {e}")))?;
+    use darwin::webdevice::files;
+    let device = |name: &str| boot_file(&format!("device/{name}"));
+    let (cryptex1, nvram) = match (device(files::ROOT_CERT), device(files::IDENTITY)) {
+        (None, None) => (Sources { ticket: Ticket::Unset, nonce_hash: None, web_device: None }, None),
+        (Some(root), Some(identity)) => {
+            let Some(image) = device(files::NVRAM) else {
+                return Err(load(format!("the web device's NVRAM ({}), which holds its nonce magazine, is not given", files::NVRAM)));
+            };
+            let w = darwin::webdevice::of_files(root, &identity, None, device(files::AP_TICKET), Some(&image)).map_err(load)?;
+            let size = image.len();
+            let medium: std::sync::Arc<dyn darwin::nvram::Medium> = std::sync::Arc::new(darwin::nvram::MemMedium(std::sync::Mutex::new(image)));
+            (Sources { ticket: Ticket::WebDevice, nonce_hash: None, web_device: Some(w) }, Some(darwin::nvram::Source { medium, size, device: false }))
+        }
+        _ => return Err(load(format!("the web device's {} and {}: one is given without the other", files::ROOT_CERT, files::IDENTITY))),
+    };
+    darwin::boot(tc.as_deref(), sandbox, device_tree.as_deref(), volume_attrs, cryptex1, nvram).map_err(|e| load(format!("the boot payload: {e}")))?;
     // The SEP's inputs, none of which the page gives: what needs the SEP
     // stops and names what is missing.
     darwin::sep::set_inputs(darwin::sep::core::Inputs { sepos: None, seprom: None, device_dir: None }).map_err(load)?;
@@ -836,6 +855,33 @@ const CORPSE_NOTIFIED: u8 = 2;
 /// The process's end is published ([`exit_published`]).
 static PUBLISHED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// The thread-call Worker is inside the kernel ([`gex_darwin_thread_calls`]),
+/// where it may hold the system's tables the global kernel lends (the IPC
+/// table first).
+static CALLS_BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Before the process's end is published: its thread-call Worker out of
+/// the kernel, as XNU's `proc_exit` runs with the process's other threads
+/// stopped. A table it held at the end's publication would be taken for
+/// one the process lost in a call that failed, and its give-back refused.
+/// Its kernel entries see the process ended from here on and take nothing
+/// more until the end is published. A wait past a few seconds (a Worker
+/// that trapped inside the kernel never comes out) is said, and the end
+/// goes on.
+pub(crate) fn calls_quiet() {
+    use std::sync::atomic::Ordering;
+    let t0 = now_ns();
+    while CALLS_BUSY.load(Ordering::Acquire) {
+        if now_ns().saturating_sub(t0) > 5_000_000_000 {
+            warn_line(&format!("[gex] pid {}: its end published while its thread-call Worker is still in the kernel (5 s); a table it holds is taken as lost\n", my_pid()));
+            return;
+        }
+        let slot = waitq::slot();
+        let seq = unsafe { k_ws_seq(slot) };
+        unsafe { k_ws_park(slot, seq, 1_000_000) };
+    }
+}
+
 /// The process's end is published (`proc_exit` is done): a corpse its task
 /// became has its last thread's work to do, which the thread-call Worker
 /// does ([`gex_darwin_thread_calls`]), as the native host's
@@ -954,9 +1000,12 @@ pub extern "C" fn gex_darwin_thread_calls() -> u32 {
                         continue;
                     }
                     let kept = with_exec_lock(|h| {
+                        CALLS_BUSY.store(true, Ordering::Release);
                         gex_kernel::darwin::corpse::exited_here(&mut h.kernel, &mut guest());
                         self::woken(&mut h.kernel);
-                        h.kernel.darwin_corpse_kept()
+                        let kept = h.kernel.darwin_corpse_kept();
+                        CALLS_BUSY.store(false, Ordering::Release);
+                        kept
                     });
                     CORPSE.store(CORPSE_NOTIFIED, Ordering::Release);
                     if !kept {
@@ -994,18 +1043,33 @@ pub extern "C" fn gex_darwin_thread_calls() -> u32 {
             seen = Some(bell.generation());
             woken = false;
             let out = with_exec_lock(|h| {
-                // An ended process's, only while a corpse keeps its kernel.
-                if exited() && !h.kernel.darwin_corpse_kept() {
-                    return None;
+                // An ended process's, only while a corpse keeps its kernel,
+                // and only once its end is published and the corpse's last
+                // thread's work done (`calls_quiet`).
+                if exited() {
+                    if !h.kernel.darwin_corpse_kept() {
+                        return Err(true);
+                    }
+                    if CORPSE.load(Ordering::Acquire) != CORPSE_NOTIFIED {
+                        return Err(false);
+                    }
                 }
+                CALLS_BUSY.store(true, Ordering::Release);
                 let next = h.kernel.darwin_thread_calls(&mut guest());
                 // The threads they woke (a kevent's, a Mach message's
                 // receiver), in their Workers.
                 self::woken(&mut h.kernel);
                 WATCHED.store(watch_print(&h.kernel), Ordering::Release);
-                Some((next, h.kernel.darwin_pipe_watch_queues()))
+                let out = (next, h.kernel.darwin_pipe_watch_queues());
+                CALLS_BUSY.store(false, Ordering::Release);
+                Ok(out)
             });
-            let Some((next, (queues, none))) = out else { break };
+            let (next, (queues, none)) = match out {
+                Ok(o) => o,
+                Err(true) => break,
+                // Its end not yet published: back to the top, which waits.
+                Err(false) => continue,
+            };
             next_call = next;
             unqueued = none;
             for &old in watched.iter().filter(|o| !queues.contains(o)) {

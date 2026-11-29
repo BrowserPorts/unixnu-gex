@@ -2388,6 +2388,15 @@ pub extern "C" fn k_proc_queue(pid: i32) -> u32 {
     procs().queue(pid)
 }
 
+/// The Darwin system boots from launchd, the page's init (pid 1): it starts
+/// with the kernel's mounts alone (`darwin::kern::BootState::Kernel`), as
+/// every process of the page then sees it from its first open. Before any
+/// process starts.
+#[no_mangle]
+pub extern "C" fn k_darwin_boot_from_launchd() {
+    gex_kernel::darwin::kern::system_boots_from_launchd();
+}
+
 /// Pid 1 is the kernel's own, with no program (`ProcTable::set_virtual_init`):
 /// the host collects what it starts as pid 1's child, an orphan that ends is
 /// let go here, and a signal to pid 1 is ignored.

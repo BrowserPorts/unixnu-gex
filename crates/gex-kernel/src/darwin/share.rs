@@ -217,6 +217,17 @@ pub mod op {
     /// the encoded reason, nothing for none.
     pub const EXIT_REASON_SET: u32 = 73;
     pub const EXIT_REASON_GET: u32 = 74;
+    /// Pid 1 started as Darwin's first process, in the kernel's group and
+    /// session ([`crate::proc::ProcTable::darwin_initproc_in_kernel_group`]):
+    /// no request.
+    pub const INITPROC_GROUP: u32 = 75;
+}
+
+/// Pid 1, Darwin's first process, in the kernel's group and session in
+/// the system's table.
+pub(crate) fn initproc_in_kernel_group() {
+    let Some(r) = remote() else { return };
+    call(r, op::INITPROC_GROUP, &[], &mut []);
 }
 
 /// Process `pid`'s exit reason `note`, in the system's table.
@@ -870,10 +881,13 @@ pub enum Value {
     BootRegionSlide = 4,
     /// `vm_kernel_addrhash_salt`, drawn once ([`super::super::pipe`]).
     AddrHashSalt = 5,
+    /// What the system had mounted at start ([`super::super::kern::BootState`]):
+    /// 1 for the kernel's mounts alone (launchd is pid 1).
+    BootKernel = 6,
 }
 
 /// The values this kernel holds for the system's: each set or not.
-static VALUES: std::sync::Mutex<[Option<u64>; 6]> = std::sync::Mutex::new([None; 6]);
+static VALUES: std::sync::Mutex<[Option<u64>; 7]> = std::sync::Mutex::new([None; 7]);
 
 /// Value `which`: the global kernel's, where it holds the system's state,
 /// after `how` (0 read, 1 set to `v`, 2 set to `v` unless set before, 3 or
@@ -886,6 +900,12 @@ pub(crate) fn value(which: Value, how: u8, v: u64) -> Option<u64> {
     let mut o = [0u8; 8];
     call(r, op::VALUE, &req, &mut o);
     Some(u64::from_le_bytes(o))
+}
+
+/// Set value `which` as this kernel holds it for the system (the global
+/// kernel's own).
+pub fn set_value_here(which: Value, v: u64) {
+    VALUES.lock().unwrap_or_else(|e| e.into_inner())[which as usize] = Some(v);
 }
 
 /// Value `which` as this kernel holds it for the system (the global
@@ -1017,6 +1037,11 @@ pub fn serve(op: u32, req: &[u8], out: &mut [u8]) -> i64 {
         }
         op::SYSTEM_STRING => super::sysctl::serve_string(req, out),
         op::CORPSE_GATE => super::corpse::serve_gate(req, out),
+        op::INITPROC_GROUP => {
+            let Some(p) = system_procs() else { return -EINVAL };
+            p.darwin_initproc_in_kernel_group();
+            0
+        }
         op::EXIT_REASON_SET => {
             let (Some(p), 5..) = (system_procs(), req.len()) else { return -EINVAL };
             let pid = i32::from_le_bytes(req[..4].try_into().unwrap());
@@ -1042,7 +1067,7 @@ pub fn serve(op: u32, req: &[u8], out: &mut [u8]) -> i64 {
             32
         }
         op::VALUE => {
-            let (Some(&which @ (0..=5)), Some(&how @ (0..=4)), 10, 8..) = (req.first(), req.get(1), req.len(), out.len()) else { return -EINVAL };
+            let (Some(&which @ (0..=6)), Some(&how @ (0..=4)), 10, 8..) = (req.first(), req.get(1), req.len(), out.len()) else { return -EINVAL };
             let v = u64::from_le_bytes(req[2..10].try_into().unwrap());
             let mut t = VALUES.lock().unwrap_or_else(|e| e.into_inner());
             let slot = &mut t[which as usize];
@@ -1395,7 +1420,7 @@ mod tests {
         assert_eq!(u64::from_le_bytes(o), 7);
         call(r, op::VALUE, &req(0, 0), &mut o);
         assert_eq!(u64::from_le_bytes(o), 7);
-        assert_eq!(serve(op::VALUE, &[6, 0, 0, 0, 0, 0, 0, 0, 0, 0], &mut o), -22);
+        assert_eq!(serve(op::VALUE, &[7, 0, 0, 0, 0, 0, 0, 0, 0, 0], &mut o), -22);
         assert_eq!(serve(op::VALUE, &[0, 5, 0, 0, 0, 0, 0, 0, 0, 0], &mut o), -22);
         assert_eq!(serve(op::VALUE, &[0, 0], &mut o), -22);
         // The boot region's slide: the first process's draw is every

@@ -495,17 +495,47 @@ pub enum BootState {
     Booted,
 }
 
-static BOOT_STATE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// [`boot_state`] once known here: 0 not yet, 1 [`BootState::Kernel`], 2
+/// [`BootState::Booted`].
+static BOOT_STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 /// Set what the system has mounted at start: [`BootState::Kernel`] when
-/// launchd is the first program.
+/// launchd is the first program. Before anything opens a file, which
+/// makes the mount list.
 pub fn set_boot_state(state: BootState) {
-    BOOT_STATE.store(state == BootState::Kernel, std::sync::atomic::Ordering::Release);
+    BOOT_STATE.store(if state == BootState::Kernel { 1 } else { 2 }, std::sync::atomic::Ordering::Release);
+    if state == BootState::Kernel {
+        // (where the global kernel holds the system's state, the system's,
+        // which each process of the page takes up: [`boot_state`])
+        let _ = super::share::value(super::share::Value::BootKernel, 1, 1);
+    }
 }
 
-/// What the system had mounted at start.
+/// The global kernel's: the system the page starts boots from launchd,
+/// its first process ([`BootState::Kernel`]), which the page names its
+/// init; set before any process of it starts.
+pub fn system_boots_from_launchd() {
+    super::share::set_value_here(super::share::Value::BootKernel, 1);
+}
+
+/// What the system had mounted at start: as set here, else (a process of
+/// the page) the system's, taken up the first time it is asked, before
+/// anything opens a file.
 pub fn boot_state() -> BootState {
-    if BOOT_STATE.load(std::sync::atomic::Ordering::Acquire) {
+    use std::sync::atomic::Ordering;
+    let known = match BOOT_STATE.load(Ordering::Acquire) {
+        0 => {
+            let kernel = match super::share::value(super::share::Value::BootKernel, 0, 0) {
+                Some(v) => v == 1,
+                None => super::share::local_value(super::share::Value::BootKernel) == Some(1),
+            };
+            let v = if kernel { 1 } else { 2 };
+            BOOT_STATE.store(v, Ordering::Release);
+            v
+        }
+        v => v,
+    };
+    if known == 1 {
         BootState::Kernel
     } else {
         BootState::Booted

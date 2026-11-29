@@ -88,10 +88,20 @@ fn start(h: &mut Host, path: &str, argv: &[String], envp: &[String]) -> Result<u
     if !EXEC_FRESH.with(|c| c.replace(false)) {
         return Err(load("a Darwin program's exec on a memory another program ran in (an exec of a Darwin process goes through its kernel's execve)".into()));
     }
-    // launchd boots as the kernel's first process, pid 1, which is the
-    // page kernel's own here.
-    if path == "/sbin/launchd" || h.kernel.pid == gex_kernel::proc::INIT_PID {
-        return Err(load("launchd as the system's first process (pid 1, the page kernel's own here)".into()));
+    // Pid 1 is launchd, the kernel's first process, when the page names it
+    // its init: dyld boots the system from pid 1, so no other Darwin
+    // program is (the page's programs are pid 1's children when it names
+    // none, as gexc's virtual init's).
+    let init = h.kernel.pid == gex_kernel::proc::INIT_PID;
+    if init && path != "/sbin/launchd" {
+        return Err(load("a Darwin program other than launchd as the system's first process (dyld boots the system from pid 1)".into()));
+    }
+    // launchd starts with the kernel's mounts alone and mounts the other
+    // volumes itself, as gexc starts it. The page said so before its
+    // process started (`k_darwin_boot_from_launchd`), as its first open
+    // makes the mount list; this one is the system's state too.
+    if init {
+        darwin::kern::set_boot_state(darwin::kern::BootState::Kernel);
     }
     // A posix_spawn's child, whose spawner's call made its task and
     // activated its image ([`spawn_stage`]): taken up once the system has
@@ -201,8 +211,12 @@ fn start(h: &mut Host, path: &str, argv: &[String], envp: &[String]) -> Result<u
             (img, Some(exec))
         }
         (Some(img), _) => {
-            // The process, of the user it runs as.
+            // The process, of the user it runs as: launchd as root, as
+            // gexc starts it.
             let k = &mut h.kernel;
+            if init {
+                k.creds = gex_kernel::syscalls::Creds::new(0, 0);
+            }
             let (uid, gid) = (k.creds.uid(), k.creds.gid());
             k.dtask.cred = darwin::cred::Cred::of(uid, gid);
             k.dtask.uniqueid = darwin::next_uniqueid();
@@ -223,6 +237,11 @@ fn start(h: &mut Host, path: &str, argv: &[String], envp: &[String]) -> Result<u
             let _ = darwin::next_task_uniqueid();
             let _ = darwin::next_task_uniqueid();
             k.dtask.task_uniqueid = darwin::next_task_uniqueid();
+            // bsd_utaskbootstrap clones launchd from the kernel's process,
+            // whose group and session are 0.
+            if init {
+                k.procs.darwin_initproc_in_kernel_group();
+            }
             k.darwin_signals_init();
             k.darwin_nofile_sync();
             // One of the page's Darwin processes from now on, and what the others
@@ -274,14 +293,15 @@ fn start(h: &mut Host, path: &str, argv: &[String], envp: &[String]) -> Result<u
         h.kernel.darwin_unimplemented(format!("an LC_UNIXTHREAD that names its stack ({sp:#x}, load_threadstack's custom stack): the default stack is made instead"));
     }
     // Its shared region, as it enters it at exec (`vm_map_exec`), as dyld
-    // left it. Pid 1 is the page kernel's own, as with gexc's virtual
-    // init, so the boot's region holds the cache launchd's dyld mapped
-    // into it at boot: the OS cryptex's, from its graft (darwin::CACHE_PATH,
-    // whose trust cache the boot's grafts loaded), for a program with dyld
-    // (gexc maps no cache for a static one). In the page each process holds
-    // its own copy of the system's region, made of the same files at the
-    // system's one slide; a posix_spawn's child too.
-    if img.program.interp.is_some() {
+    // left it. Where pid 1 is the page kernel's own, as with gexc's virtual
+    // init, the boot's region holds the cache launchd's dyld mapped into it
+    // at boot: the OS cryptex's, from its graft (darwin::CACHE_PATH, whose
+    // trust cache the boot's grafts loaded), for a program with dyld (gexc
+    // maps no cache for a static one). In the page each process holds its
+    // own copy of the system's region, made of the same files at the
+    // system's one slide; a posix_spawn's child too. launchd itself, pid 1,
+    // finds its region empty and its dyld maps the cache.
+    if img.program.interp.is_some() && !init {
         let (dir, main) = darwin::CACHE_PATH.rsplit_once('/').expect("the shared cache's path");
         let t0 = now_ns();
         h.kernel.darwin_boot_shared_region(dir, main).map_err(|e| load(format!("the boot's shared region: {e}")))?;

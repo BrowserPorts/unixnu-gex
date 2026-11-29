@@ -54,10 +54,14 @@ export class Programs {
     this.#on = on;
   }
 
-  /** At boot: pid 1 (a program, `init`, or the kernel's own). */
-  async start({ init }) {
+  /** At boot: pid 1 (a program, `init`, or the kernel's own). `launchd`:
+   *  the init is Darwin's launchd, from which the Darwin system boots with
+   *  the kernel's mounts alone (`k_darwin_boot_from_launchd`), before its
+   *  process opens anything. */
+  async start({ init, launchd = false }) {
     const list = [];
     if (!init) list.push({ f: 'k_init_virtual', a: [1] }, { f: 'k_proc_set_info', a: [INIT, { in: 'init\ninit\0' }] });
+    if (init && launchd) list.push({ f: 'k_darwin_boot_from_launchd', a: [] });
     list.push({ f: 'k_proc_queue', a: [INIT] });
     // The wait slot in the same batch.
     const [res] = await Promise.all([this.#k.calls(list), this.#k.prepareWatch()]);

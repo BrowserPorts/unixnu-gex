@@ -201,6 +201,59 @@ pub mod op {
     /// request its call, volume slot, the caller's `nanotime` and the
     /// call's arguments; the answer 0 and its result, or 1 and its error.
     pub const NX: u32 = 68;
+    /// The corpses' creation gate ([`super::super::corpse::serve_gate`]):
+    /// the request how (0 take, 1 release, 2 read) and the reference's
+    /// flags (2 bytes); the answer 4 bytes.
+    pub const CORPSE_GATE: u32 = 69;
+    /// The corpse list ([`super::super::corpse::serve_registry`]): a
+    /// corpse registered, found by its task's key, and removed.
+    pub const CORPSE_REGISTER: u32 = 70;
+    pub const CORPSE_FIND: u32 = 71;
+    pub const CORPSE_REMOVE: u32 = 72;
+    /// A process's exit reason in the system's table
+    /// ([`crate::proc::ProcTable::begin_exit`]): a set's request the pid
+    /// and the encoded reason ([`super::super::reason::note_encode`]),
+    /// taken unless its exit has begun already; a get's the pid, its answer
+    /// the encoded reason, nothing for none.
+    pub const EXIT_REASON_SET: u32 = 73;
+    pub const EXIT_REASON_GET: u32 = 74;
+}
+
+/// Process `pid`'s exit reason `note`, in the system's table.
+pub(crate) fn exit_reason_set(pid: i32, note: &crate::signal::Note) {
+    let Some(r) = remote() else { return };
+    let b = super::reason::note_encode(note).expect("an exit reason is an os_reason");
+    let mut req = pid.to_le_bytes().to_vec();
+    req.extend_from_slice(&b);
+    call(r, op::EXIT_REASON_SET, &req, &mut []);
+}
+
+/// Process `pid`'s exit reason as the system's table has it.
+pub(crate) fn exit_reason_get(pid: i32) -> Option<crate::signal::Note> {
+    let r = remote()?;
+    let b = call_read(r, op::EXIT_REASON_GET, &pid.to_le_bytes());
+    if b.is_empty() {
+        return None;
+    }
+    match super::reason::note_decode(&b) {
+        Some(n) => Some(n),
+        None => panic!("gex: the global kernel's exit reason of process {pid} is not one"),
+    }
+}
+
+/// The corpses' creation gate, where the global kernel holds it (a process
+/// of the page): its answer to `how` with `flags` ([`op::CORPSE_GATE`]);
+/// none elsewhere (this kernel's own gate is the system's).
+pub(crate) fn corpse_gate(how: u8, flags: u16) -> Option<u32> {
+    let r = remote()?;
+    let mut req = vec![how];
+    req.extend_from_slice(&flags.to_le_bytes());
+    let mut o = [0u8; 4];
+    let n = (r.call)(op::CORPSE_GATE, &req, &mut o);
+    if n != 4 {
+        panic!("gex: the global kernel answered the corpses' gate ({how}, flags {flags:#x}) with {n}: a release of more corpses than are in flight, or a call it does not know");
+    }
+    Some(u32::from_le_bytes(o))
 }
 
 /// Process `pid` has exec'd: the system's table's `P_EXEC`.
@@ -963,6 +1016,24 @@ pub fn serve(op: u32, req: &[u8], out: &mut [u8]) -> i64 {
             24
         }
         op::SYSTEM_STRING => super::sysctl::serve_string(req, out),
+        op::CORPSE_GATE => super::corpse::serve_gate(req, out),
+        op::EXIT_REASON_SET => {
+            let (Some(p), 5..) = (system_procs(), req.len()) else { return -EINVAL };
+            let pid = i32::from_le_bytes(req[..4].try_into().unwrap());
+            let Some(n) = super::reason::note_decode(&req[4..]) else { return -EINVAL };
+            p.begin_exit(pid, Some(n));
+            0
+        }
+        op::EXIT_REASON_GET => {
+            let (Some(p), 4) = (system_procs(), req.len()) else { return -EINVAL };
+            let pid = i32::from_le_bytes(req.try_into().unwrap());
+            let Some(b) = p.exit_reason(pid).and_then(|n| super::reason::note_encode(&n)) else { return 0 };
+            if b.len() <= out.len() {
+                out[..b.len()].copy_from_slice(&b);
+            }
+            b.len() as i64
+        }
+        op::CORPSE_REGISTER | op::CORPSE_FIND | op::CORPSE_REMOVE => super::corpse::serve_registry(op, req, out),
         op::NX => super::disknode::serve(req, out),
         op::BOOT_PAYLOAD => {
             let (32, 32..) = (req.len(), out.len()) else { return -EINVAL };

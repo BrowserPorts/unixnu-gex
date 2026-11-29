@@ -187,14 +187,117 @@ static INFLIGHT: AtomicU32 = AtomicU32::new(0);
 /// `KERN_RESOURCE_SHORTAGE`.
 const KERN_RESOURCE_SHORTAGE: u64 = 6;
 
+/// The gate's word: the global kernel's where it holds the system's state
+/// (a process of the page), else this kernel's own.
+fn gate_word() -> u32 {
+    match super::share::corpse_gate(GATE_READ, 0) {
+        Some(w) => w,
+        None => INFLIGHT.load(Ordering::Relaxed),
+    }
+}
+
 /// `total_corpses_count`: the corpses in flight.
 pub fn total_corpses_count() -> u16 {
-    (INFLIGHT.load(Ordering::Relaxed) >> 16) as u16
+    (gate_word() >> 16) as u16
 }
 
 /// The simulated user faults among them.
 pub fn total_user_faults_count() -> u16 {
-    INFLIGHT.load(Ordering::Relaxed) as u16
+    gate_word() as u16
+}
+
+/// What [`corpse_gate`]'s answer says: a take's, a release's, a read's.
+pub(crate) const GATE_TAKE: u8 = 0;
+pub(crate) const GATE_RELEASE: u8 = 1;
+pub(crate) const GATE_READ: u8 = 2;
+
+/// Why a reference could not be taken ([`gate_take`]), with the count the
+/// take would have made.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Shortage {
+    Faults(u16),
+    Corpses(u16),
+}
+
+/// `task_crashinfo_get_ref`'s change to the gate's word `w`: the corpses
+/// in flight after it, or why there is no room.
+fn gate_take(w: &AtomicU32, f: u16) -> Result<u16, Shortage> {
+    let mut old = w.load(Ordering::Relaxed);
+    loop {
+        let (mut faults, mut corpses) = (old as u16, (old >> 16) as u16);
+        if f & flags::USER_FAULT != 0 {
+            let had = faults;
+            faults = faults.wrapping_add(1);
+            if had >= TOTAL_USER_FAULTS_ALLOWED {
+                return Err(Shortage::Faults(faults));
+            }
+        }
+        let had = corpses;
+        corpses = corpses.wrapping_add(1);
+        if had >= TOTAL_CORPSES_ALLOWED {
+            return Err(Shortage::Corpses(corpses));
+        }
+        let new = u32::from(faults) | (u32::from(corpses) << 16);
+        match w.compare_exchange(old, new, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return Ok(corpses),
+            Err(v) => old = v,
+        }
+    }
+}
+
+/// `task_crashinfo_release_ref`'s change to the gate's word `w`: the
+/// corpses in flight after it; none for a release of more than were taken.
+fn gate_release(w: &AtomicU32, f: u16) -> Option<u16> {
+    let mut old = w.load(Ordering::Relaxed);
+    loop {
+        let (mut faults, mut corpses) = (old as u16, (old >> 16) as u16);
+        if f & flags::USER_FAULT != 0 {
+            faults = faults.checked_sub(1)?;
+        }
+        corpses = corpses.checked_sub(1)?;
+        let new = u32::from(faults) | (u32::from(corpses) << 16);
+        match w.compare_exchange(old, new, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return Some(corpses),
+            Err(v) => old = v,
+        }
+    }
+}
+
+/// A gate call [`super::share::op::CORPSE_GATE`] carried, answered by
+/// this kernel, which holds the system's gate: the request how (a byte)
+/// and the flags (2 bytes); the answer 4 bytes, a take's what it found (0
+/// taken, 1 too many faults, 2 too many corpses; a byte), a byte 0 and
+/// the count, a release's 0, 0 and the corpses after it (`-EINVAL` for
+/// more released than taken), a read's the word.
+pub(crate) fn serve_gate(req: &[u8], out: &mut [u8]) -> i64 {
+    serve_gate_on(&INFLIGHT, req, out)
+}
+
+/// [`serve_gate`] on the gate's word `w`.
+fn serve_gate_on(w: &AtomicU32, req: &[u8], out: &mut [u8]) -> i64 {
+    const EINVAL: i64 = 22;
+    let (3, 4..) = (req.len(), out.len()) else { return -EINVAL };
+    let f = u16::from_le_bytes([req[1], req[2]]);
+    let (k, n) = match req[0] {
+        GATE_TAKE => match gate_take(w, f) {
+            Ok(c) => (0u8, c),
+            Err(Shortage::Faults(n)) => (1, n),
+            Err(Shortage::Corpses(n)) => (2, n),
+        },
+        GATE_RELEASE => match gate_release(w, f) {
+            Some(c) => (0, c),
+            None => return -EINVAL,
+        },
+        GATE_READ => {
+            out[..4].copy_from_slice(&w.load(Ordering::Relaxed).to_le_bytes());
+            return 4;
+        }
+        _ => return -EINVAL,
+    };
+    out[0] = k;
+    out[1] = 0;
+    out[2..4].copy_from_slice(&n.to_le_bytes());
+    4
 }
 
 /// `task_crashinfo_get_ref`: one more corpse in flight (and user fault,
@@ -203,30 +306,27 @@ pub fn total_user_faults_count() -> u16 {
 /// for the kernel log lines it writes ([`kernel_log`]).
 pub fn get_ref(f: u16, who: (&str, i32)) -> Result<(), u64> {
     let (name, pid) = who;
-    let mut old = INFLIGHT.load(Ordering::Relaxed);
-    loop {
-        let (mut faults, mut corpses) = (old as u16, (old >> 16) as u16);
-        if f & flags::USER_FAULT != 0 {
-            let had = faults;
-            faults = faults.wrapping_add(1);
-            if had >= TOTAL_USER_FAULTS_ALLOWED {
-                kernel_log(format!("{name}[{pid}] Corpse failure, too many faults {faults}"));
-                return Err(KERN_RESOURCE_SHORTAGE);
-            }
+    let got = match super::share::corpse_gate(GATE_TAKE, f) {
+        Some(a) => match (a as u8, (a >> 16) as u16) {
+            (0, c) => Ok(c),
+            (1, n) => Err(Shortage::Faults(n)),
+            (2, n) => Err(Shortage::Corpses(n)),
+            (k, _) => panic!("gex: the global kernel answered a corpse's reference with {k}"),
+        },
+        None => gate_take(&INFLIGHT, f),
+    };
+    match got {
+        Ok(corpses) => {
+            kernel_log(format!("{name}[{pid}] Corpse allowed {corpses} of {TOTAL_CORPSES_ALLOWED}"));
+            Ok(())
         }
-        let had = corpses;
-        corpses = corpses.wrapping_add(1);
-        if had >= TOTAL_CORPSES_ALLOWED {
+        Err(Shortage::Faults(faults)) => {
+            kernel_log(format!("{name}[{pid}] Corpse failure, too many faults {faults}"));
+            Err(KERN_RESOURCE_SHORTAGE)
+        }
+        Err(Shortage::Corpses(corpses)) => {
             kernel_log(format!("{name}[{pid}] Corpse failure, too many {corpses}"));
-            return Err(KERN_RESOURCE_SHORTAGE);
-        }
-        let new = u32::from(faults) | (u32::from(corpses) << 16);
-        match INFLIGHT.compare_exchange(old, new, Ordering::Relaxed, Ordering::Relaxed) {
-            Ok(_) => {
-                kernel_log(format!("{name}[{pid}] Corpse allowed {corpses} of {TOTAL_CORPSES_ALLOWED}"));
-                return Ok(());
-            }
-            Err(v) => old = v,
+            Err(KERN_RESOURCE_SHORTAGE)
         }
     }
 }
@@ -240,22 +340,11 @@ pub fn kernel_log(line: String) {
 
 /// `task_crashinfo_release_ref`.
 pub fn release_ref(f: u16) {
-    let mut old = INFLIGHT.load(Ordering::Relaxed);
-    loop {
-        let (mut faults, mut corpses) = (old as u16, (old >> 16) as u16);
-        if f & flags::USER_FAULT != 0 {
-            faults = faults.checked_sub(1).expect("corpse in flight count over-release");
-        }
-        corpses = corpses.checked_sub(1).expect("corpse in flight count over-release");
-        let new = u32::from(faults) | (u32::from(corpses) << 16);
-        match INFLIGHT.compare_exchange(old, new, Ordering::Relaxed, Ordering::Relaxed) {
-            Ok(_) => {
-                kernel_log(format!("Corpse released, count at {corpses}"));
-                return;
-            }
-            Err(v) => old = v,
-        }
-    }
+    let corpses = match super::share::corpse_gate(GATE_RELEASE, f) {
+        Some(a) => (a >> 16) as u16,
+        None => gate_release(&INFLIGHT, f).expect("corpse in flight count over-release"),
+    };
+    kernel_log(format!("Corpse released, count at {corpses}"));
 }
 
 /// `task_crashinfo_alloc_init` of a zeroed `CORPSEINFO_ALLOCATION_SIZE`
@@ -538,15 +627,94 @@ fn registry() -> std::sync::MutexGuard<'static, std::collections::HashMap<super:
 }
 
 /// `task_add_to_corpse_task_list`: task `task`'s corpse, as other tasks'
-/// kernels reach it.
+/// kernels reach it. Where the global kernel holds the system's state (a
+/// process of the page), the list is its: the corpse goes there too, but
+/// its address space, which only its own process's Worker reaches.
 pub(crate) fn register(task: super::ipc::TaskKey, r: Registered) {
+    if let Some(rm) = super::share::remote() {
+        let mut p = super::ipc::wire::Put::default();
+        p.u64(task);
+        p.i32(r.pid);
+        p.u64(r.task_uniqueid);
+        p.bytes(&r.info);
+        super::share::call(rm, super::share::op::CORPSE_REGISTER, &p.0, &mut []);
+    }
     registry().insert(task, std::sync::Arc::new(r));
 }
 
+/// `task_remove_from_corpse_task_list`: task `task`'s corpse ends.
+fn unregister(task: super::ipc::TaskKey) {
+    registry().remove(&task);
+    if let Some(rm) = super::share::remote() {
+        super::share::call(rm, super::share::op::CORPSE_REMOVE, &task.to_le_bytes(), &mut []);
+    }
+}
+
 /// Task `task` if it is a corpse (`task_is_a_corpse`), as its kernel
-/// registered it.
+/// registered it: this kernel's own, or one of another process of the
+/// page, from the global kernel's list (without its address space).
 pub fn find(task: super::ipc::TaskKey) -> Option<std::sync::Arc<Registered>> {
-    registry().get(&task).cloned()
+    if let Some(r) = registry().get(&task).cloned() {
+        return Some(r);
+    }
+    let rm = super::share::remote()?;
+    let b = super::share::call_read(rm, super::share::op::CORPSE_FIND, &task.to_le_bytes());
+    if b.is_empty() {
+        return None;
+    }
+    let g = &mut super::ipc::wire::Get::new(&b);
+    let r = (|| Ok::<_, super::ipc::wire::Bad>(Registered { pid: g.i32()?, task_uniqueid: g.u64()?, info: g.bytes()?, vm: None }))();
+    match r {
+        Ok(r) => Some(std::sync::Arc::new(r)),
+        Err(e) => panic!("gex: the global kernel's corpse of task {task} is not one ({e:?})"),
+    }
+}
+
+/// The tasks of process `pid` that are corpses on this kernel's list (the
+/// global kernel's, for the processes of the page: a corpse's task
+/// outlives its process, and so does what other tasks leave for it).
+pub(crate) fn registered_of(pid: i32) -> Vec<super::ipc::TaskKey> {
+    registry().iter().filter(|(_, r)| r.pid == pid).map(|(&k, _)| k).collect()
+}
+
+/// A corpse list call the share channel carried, answered by this kernel,
+/// which holds the system's list: a registration's request the task's key,
+/// its pid, its `task_uniqueid` and its crash information; a find's the
+/// key, its answer the same but the key, or nothing for none; a removal's
+/// the key. The global kernel's list holds no address space.
+pub(crate) fn serve_registry(op: u32, req: &[u8], out: &mut [u8]) -> i64 {
+    use super::share::op as o;
+    const EINVAL: i64 = 22;
+    match op {
+        o::CORPSE_REGISTER => {
+            let g = &mut super::ipc::wire::Get::new(req);
+            let r = (|| Ok::<_, super::ipc::wire::Bad>((g.u64()?, Registered { pid: g.i32()?, task_uniqueid: g.u64()?, info: g.bytes()?, vm: None })))();
+            let Ok((task, r)) = r else { return -EINVAL };
+            registry().insert(task, std::sync::Arc::new(r));
+            0
+        }
+        o::CORPSE_FIND => {
+            let 8 = req.len() else { return -EINVAL };
+            let task = u64::from_le_bytes(req.try_into().unwrap());
+            let Some(r) = registry().get(&task).cloned() else { return 0 };
+            let mut p = super::ipc::wire::Put::default();
+            p.i32(r.pid);
+            p.u64(r.task_uniqueid);
+            p.bytes(&r.info);
+            if p.0.len() <= out.len() {
+                out[..p.0.len()].copy_from_slice(&p.0);
+            }
+            p.0.len() as i64
+        }
+        o::CORPSE_REMOVE => {
+            let 8 = req.len() else { return -EINVAL };
+            let task = u64::from_le_bytes(req.try_into().unwrap());
+            registry().remove(&task);
+            super::ipc::wire::corpse_ended(task);
+            0
+        }
+        _ => -EINVAL,
+    }
 }
 
 /// `CPU_TYPE_ARM64`: `cpu_type()` with `CPU_ARCH_ABI64`, for a 64-bit
@@ -635,7 +803,14 @@ impl crate::syscalls::Kernel {
             self.darwin_unimplemented("a corpse's crash information for a process with no record of its own".into());
             return;
         };
-        let record = super::rusage::crash_record(&self.procs, self.pid, &public, bills, true);
+        // Its pages and counters looked at through its own memory in the
+        // page, the one view of them there (the table's look from outside
+        // has none).
+        let own = if self.procs.is_shared() { self.procs.own_memory(self.pid).ok() } else { None };
+        let record = match own {
+            Some(mem) => super::rusage::crash_record_here(&self.procs, self.pid, &public, bills, true, &self.mem, &*mem),
+            None => super::rusage::crash_record(&self.procs, self.pid, &public, bills, true),
+        };
         let Some(mut c) = self.dtask.corpse.take() else { return };
         let tid = self.tid;
         let info = self.darwin_populate_corpse_crashinfo(&mut c, &public, code, subcode, &udata, None, super::exception::EXC_CRASH, record, Some(tid));
@@ -1132,7 +1307,7 @@ impl crate::syscalls::Kernel {
     /// corpse in flight is no longer counted, and its kernel is let go.
     pub(crate) fn darwin_corpse_terminate(&mut self) {
         let key = self.ipc().task;
-        registry().remove(&key);
+        unregister(key);
         let Some(mut c) = self.dtask.corpse.take() else { return };
         c.pending_report = false;
         let keep = std::mem::take(&mut c.keep);
@@ -1268,6 +1443,34 @@ pub fn exited(pid: i32) {
     k.darwin_ipc_leave();
 }
 
+/// [`hold`] where the host keeps the task's kernel itself past its
+/// process's end (the page: a process's kernel lives while any Worker of
+/// the process does, its thread-call Worker among them, which serves the
+/// corpse): the corpse marked kept. Whether the task is a corpse so kept.
+pub fn hold_here(k: &mut crate::syscalls::Kernel) -> bool {
+    let Some(c) = k.dtask.corpse.as_mut().filter(|c| c.pending_report && c.keep.0.is_none()) else { return false };
+    c.keep.0 = Some(Box::new(()));
+    true
+}
+
+/// [`exited`] for a corpse [`hold_here`] kept, its process's end
+/// published: its last thread's work, on its own memory `m`.
+pub fn exited_here(k: &mut crate::syscalls::Kernel, m: &mut crate::GuestMem<'_>) {
+    if !k.darwin_corpse_kept() {
+        return;
+    }
+    k.darwin_corpse_last_thread(m);
+    k.darwin_ipc_leave();
+}
+
+impl crate::syscalls::Kernel {
+    /// Whether this task is a corpse its host keeps past its process's end
+    /// ([`hold`], [`hold_here`]), not yet ended.
+    pub fn darwin_corpse_kept(&self) -> bool {
+        self.dtask.corpse.as_ref().is_some_and(|c| c.keep.0.is_some())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1353,5 +1556,64 @@ mod tests {
             release_ref(flags::HAS_REF);
         }
         assert_eq!(INFLIGHT.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn the_global_kernels_gate_answers_as_the_gate_counts() {
+        // A word of the test's own, not the system's.
+        let w = AtomicU32::new(0);
+        let ask = |how: u8, f: u16| {
+            let mut out = [0u8; 4];
+            let mut req = vec![how];
+            req.extend_from_slice(&f.to_le_bytes());
+            assert_eq!(serve_gate_on(&w, &req, &mut out), 4);
+            out
+        };
+        for n in 1..=TOTAL_CORPSES_ALLOWED {
+            assert_eq!(ask(GATE_TAKE, flags::HAS_REF), [0, 0, n as u8, 0]);
+        }
+        // Full: too many, with the count the take would have made.
+        assert_eq!(ask(GATE_TAKE, flags::HAS_REF), [2, 0, TOTAL_CORPSES_ALLOWED as u8 + 1, 0]);
+        assert_eq!(ask(GATE_RELEASE, flags::HAS_REF), [0, 0, TOTAL_CORPSES_ALLOWED as u8 - 1, 0]);
+        assert_eq!(ask(GATE_TAKE, flags::HAS_REF | flags::USER_FAULT), [0, 0, TOTAL_CORPSES_ALLOWED as u8, 0]);
+        assert_eq!(ask(GATE_TAKE, flags::HAS_REF | flags::USER_FAULT), [1, 0, 2, 0]);
+        assert_eq!(u32::from_le_bytes(ask(GATE_READ, 0)), 1 | u32::from(TOTAL_CORPSES_ALLOWED) << 16);
+        // More released than taken: refused, the word as it was.
+        let left = TOTAL_CORPSES_ALLOWED;
+        for n in (0..left).rev() {
+            let f = if n == left - 1 { flags::HAS_REF | flags::USER_FAULT } else { flags::HAS_REF };
+            assert_eq!(ask(GATE_RELEASE, f), [0, 0, n as u8, 0]);
+        }
+        let mut out = [0u8; 4];
+        assert_eq!(serve_gate_on(&w, &[GATE_RELEASE, flags::HAS_REF as u8, 0], &mut out), -22);
+        assert_eq!(w.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn the_global_kernels_corpse_list_keeps_a_corpse_until_it_ends() {
+        use crate::darwin::share::op;
+        // (a key of this test's own)
+        let task = 0x7e57_c0de_0000_0001;
+        let mut p = crate::darwin::ipc::wire::Put::default();
+        p.u64(task);
+        p.i32(4242);
+        p.u64(77);
+        p.bytes(&[1, 2, 3, 4]);
+        assert_eq!(serve_registry(op::CORPSE_REGISTER, &p.0, &mut []), 0);
+        assert_eq!(registered_of(4242), vec![task]);
+        // Found by its key: its pid, task_uniqueid and crash information.
+        let mut out = [0u8; 64];
+        let n = serve_registry(op::CORPSE_FIND, &task.to_le_bytes(), &mut out);
+        let mut q = crate::darwin::ipc::wire::Put::default();
+        q.i32(4242);
+        q.u64(77);
+        q.bytes(&[1, 2, 3, 4]);
+        assert_eq!(&out[..n as usize], &q.0[..]);
+        // Too little room: the length, nothing copied.
+        let mut small = [0u8; 4];
+        assert_eq!(serve_registry(op::CORPSE_FIND, &task.to_le_bytes(), &mut small), q.0.len() as i64);
+        assert_eq!(serve_registry(op::CORPSE_REMOVE, &task.to_le_bytes(), &mut []), 0);
+        assert_eq!(serve_registry(op::CORPSE_FIND, &task.to_le_bytes(), &mut out), 0);
+        assert!(registered_of(4242).is_empty());
     }
 }

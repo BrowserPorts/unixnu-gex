@@ -2682,13 +2682,19 @@ impl ProcTable {
             return false;
         }
         p.lexit = true;
-        p.exit_reason = Some(reason);
+        p.exit_reason = Some(std::sync::Arc::clone(&reason));
         p.lterm |= flags;
         p.pending.fetch_or(1u64 << (SIGKILL - 1), Ordering::AcqRel);
         SIGNAL_SEQ.fetch_add(1, Ordering::Release);
         p.queue.notify();
         // exit_with_reason's proc_prepareexit, in the killer's context.
         t.mark_exited(pid);
+        drop(t);
+        // (in a table that is really somewhere else, the system's record
+        // too, which its parent's proc_pidinfo reads)
+        if self.remote.is_some() {
+            crate::darwin::share::exit_reason_set(pid, &reason);
+        }
         true
     }
 
@@ -2709,11 +2715,19 @@ impl ProcTable {
     /// action: `reason` (the thread's) is the process's exit reason unless
     /// its exit has begun already.
     pub fn begin_exit(&self, pid: i32, reason: Option<crate::signal::Note>) {
-        if let Some(p) = self.lock().procs.iter_mut().find(|p| p.pid == pid) {
-            if !p.lexit {
+        let took = match self.lock().procs.iter_mut().find(|p| p.pid == pid) {
+            Some(p) if !p.lexit => {
                 p.lexit = true;
-                p.exit_reason = reason;
+                p.exit_reason = reason.clone();
+                true
             }
+            Some(_) => false,
+            None => true,
+        };
+        // (in a table that is really somewhere else, the system's record
+        // too, which its parent's proc_pidinfo reads)
+        if let (true, true, Some(n)) = (took, self.remote.is_some(), &reason) {
+            crate::darwin::share::exit_reason_set(pid, n);
         }
     }
 
@@ -2929,7 +2943,13 @@ impl ProcTable {
 
     /// `pid`'s `p_exit_reason`, a zombie's too.
     pub fn exit_reason(&self, pid: i32) -> Option<crate::signal::Note> {
-        self.lock().procs.iter().find(|p| p.pid == pid).and_then(|p| p.exit_reason.clone())
+        let here = self.lock().procs.iter().find(|p| p.pid == pid).map(|p| p.exit_reason.clone());
+        match here {
+            Some(r) => r,
+            // Another process of the page's: the system's record.
+            None if self.remote.is_some() => crate::darwin::share::exit_reason_get(pid),
+            None => None,
+        }
     }
 
     /// Add a thread's final times to `pid`'s ended threads'.

@@ -22220,6 +22220,7 @@ fn publish_exit(pid: i32, status: i32) {
         outgrow_end(pid, status);
         home.procs().exit(pid, status);
     }
+    darwin::exit_published();
 }
 
 /// A forced exit's `p_xstat` (a wait status) as the page's exit status (an

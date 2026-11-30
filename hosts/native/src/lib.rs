@@ -3581,13 +3581,18 @@ fn start_guest_thread(cx: Arc<SpawnContext>, child: ThreadState) -> Result<()> {
 /// memory, skipping what is zero already: ranges the kernel knows are
 /// (`MemoryMap::clean`, the caller's), the pages the host never gave the
 /// parent (`/proc/self/pagemap` says neither present nor swapped) without
-/// reading them, and the present pages that read as zero without writing
-/// them. Wine under 32-bit Wine reserves ~2.5 GiB of address space, almost none of
+/// reading them, unless a host file is mapped there (a shared cache's file,
+/// a kept slid copy: an untouched page of a file mapping holds the file's
+/// bytes, not zeros), and the present pages that read as zero without
+/// writing them. Wine under 32-bit Wine reserves ~2.5 GiB of address space, almost none of
 /// it touched, and copying it whole was 2-3 s of every fork -- twice per Wine
 /// child, whose `spawn_process` forks and forks again.
 struct SparseCopy {
     pagemap: Option<std::fs::File>,
     buf: Vec<u8>,
+    /// The host's file mappings (`/proc/self/maps`), by host address,
+    /// sorted: what `pagemap` cannot say is zero when not present.
+    files: Vec<(usize, usize)>,
 }
 
 impl SparseCopy {
@@ -3599,7 +3604,38 @@ impl SparseCopy {
         let pagemap = (std::env::var_os("GEX_FORK_FULL_COPY").is_none())
             .then(|| std::fs::File::open("/proc/self/pagemap").ok())
             .flatten();
-        SparseCopy { pagemap, buf: vec![0; Self::BATCH * 8] }
+        let files = if pagemap.is_some() { Self::file_mappings() } else { Vec::new() };
+        SparseCopy { pagemap, buf: vec![0; Self::BATCH * 8], files }
+    }
+
+    /// The host's mappings of files, from `/proc/self/maps`: an inode and
+    /// a path that is no anonymous shared memory's (a memfd, `/dev/zero`,
+    /// System V's), sorted by start.
+    fn file_mappings() -> Vec<(usize, usize)> {
+        let Ok(maps) = std::fs::read_to_string("/proc/self/maps") else { return Vec::new() };
+        let mut out: Vec<(usize, usize)> = maps
+            .lines()
+            .filter_map(|l| {
+                let mut f = l.split_ascii_whitespace();
+                let (range, _perms, _off, _dev, inode) = (f.next()?, f.next()?, f.next()?, f.next()?, f.next()?);
+                let path = f.collect::<Vec<_>>().join(" ");
+                let anon = inode == "0" || path.is_empty() || path.starts_with('[') || path.starts_with("/memfd:") || path.starts_with("/dev/zero") || path.starts_with("/SYSV");
+                if anon {
+                    return None;
+                }
+                let (a, b) = range.split_once('-')?;
+                Some((usize::from_str_radix(a, 16).ok()?, usize::from_str_radix(b, 16).ok()?))
+            })
+            .collect();
+        out.sort_unstable();
+        out
+    }
+
+    /// Whether host address `at` is in one of the host's file mappings
+    /// `files`.
+    fn file_backed(files: &[(usize, usize)], at: usize) -> bool {
+        let i = files.partition_point(|&(s, _)| s <= at);
+        i > 0 && at < files[i - 1].1
     }
 
     /// Bytes written to `dst` (the non-zero pages of `src[a..b]`).
@@ -3630,7 +3666,7 @@ impl SparseCopy {
                     Some(e) => u64::from_le_bytes(e[k * 8..k * 8 + 8].try_into().unwrap()) >> 62 != 0,
                     None => true,
                 };
-                if !present {
+                if !present && !Self::file_backed(&self.files, base + p + k * page) {
                     continue;
                 }
                 let r = p + k * page..p + (k + 1) * page;

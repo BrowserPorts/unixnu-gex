@@ -133,6 +133,9 @@ const OWNER_ATTRS: u32 = al::cmn::OWNERID | al::cmn::GRPID | al::cmn::ACCESSMASK
 /// (the one it was opened on), or the one `path` is on.
 fn vnode(pio: &PathIo<'_>, path: &str, md: &Metadata, name: Option<&str>, want_children: bool, want_owner: bool, on: Option<&'static Mount>) -> Result<Vn, Errno> {
     let mnt: &Mount = on.unwrap_or_else(|| mount_of(path));
+    if let Some(lower) = super::kern::bind_lower(mnt, path) {
+        return bind_vnode(pio, mnt, path, &lower, md, name, want_children, want_owner);
+    }
     if mnt.fs == super::kern::Fs::Devfs {
         // A listing of the directory devfs is mounted on finds the
         // directory it covers, not devfs's root.
@@ -227,6 +230,128 @@ fn vnode(pio: &PathIo<'_>, path: &str, md: &Metadata, name: Option<&str>, want_c
 /// `VT_DEVFS`.
 const VT_DEVFS: u32 = 18;
 
+/// `VT_BINDFS`.
+const VT_BINDFS: u32 = 27;
+
+/// A mount's filesystem's own `f_capabilities` (its `vfs_getattr`'s, before
+/// `getvolattrlist` adds its own): APFS's, of the volume's superblock as
+/// the kernel holds it (super::disknode::caps_facts); devfs's; bindfs's,
+/// the lower mount's changed as `bindfs_vfs_getattr` changes them.
+fn fs_caps(mnt: &Mount) -> Result<VolCaps, Errno> {
+    const FMT_PERSISTENTOBJECTIDS: u32 = 0x1;
+    const FMT_HIDDEN_FILES: u32 = 0x2000;
+    const FMT_PATH_FROM_ID: u32 = 0x4000;
+    // VOL_CAP_INT_SEARCHFS, _ATTRLIST, _READDIRATTR, _EXCHANGEDATA,
+    // _COPYFILE, _ALLOCATE, _VOL_RENAME, _ADVLOCK, _FLOCK.
+    const INT_NOT_BINDFS: u32 = 0x1 | 0x2 | 0x8 | 0x10 | 0x20 | 0x40 | 0x80 | 0x100 | 0x200;
+    match mnt.fs {
+        super::kern::Fs::Devfs => Ok(DEVFS_CAPS),
+        super::kern::Fs::Apfs => {
+            let index = super::kern::mount_volume(mnt).ok_or(Errno::EIO)?;
+            match super::disknode::caps_facts(index) {
+                Ok(f) => Ok(apfs_caps(&f, matches!(mnt.from, super::kern::From::Snapshot(_)))),
+                Err(why) => {
+                    super::note_unimplemented(format!("the capabilities of the volume mounted on {} (apfs_vfsop_getattr's f_capabilities, of its superblock): {why}", mnt.on));
+                    Err(Errno::EIO)
+                }
+            }
+        }
+        super::kern::Fs::Bindfs { .. } => {
+            let lower = super::kern::bind_lower(mnt, mnt.on).ok_or(Errno::EIO)?;
+            let mut c = fs_caps(mount_of(&lower))?;
+            // No vget: no persistent ids, no path from an id; hidden files
+            // always; none of the interfaces that need a writable volume
+            // or vnode operations bindfs lacks.
+            c.capabilities[0] = (c.capabilities[0] & !(FMT_PERSISTENTOBJECTIDS | FMT_PATH_FROM_ID)) | FMT_HIDDEN_FILES;
+            c.valid[0] = (c.valid[0] & !(FMT_PERSISTENTOBJECTIDS | FMT_PATH_FROM_ID)) | FMT_HIDDEN_FILES;
+            c.capabilities[1] = 0;
+            c.valid[1] &= !INT_NOT_BINDFS;
+            Ok(c)
+        }
+    }
+}
+
+/// A bindfs volume's attributes, `bindfs_vfs_getattr`'s: the sizes and
+/// counts its mount copied from the lower mount; zero for its creation,
+/// modification and access times, its owner and subtype; the
+/// capabilities [`fs_caps`] gives; as its own attributes its name,
+/// capabilities and attributes; its name the covered directory's. It
+/// gives no UUID, object counts, object limit, quota, reserve or backup
+/// time, and keeps no extended security.
+fn bind_volume(pio: &PathIo<'_>, mnt: &'static Mount, want_owner: bool, want_caps: bool) -> Result<VolInfo, Errno> {
+    use al::cmn;
+    let caps = if want_caps { fs_caps(mnt)? } else { VolCaps::default() };
+    let md = pio.ns.metadata(mnt.on)?;
+    let root = vnode(pio, mnt.on, &md, None, false, want_owner, Some(mnt))?;
+    let (bsize, iosize, [blocks, bfree, bavail, _, _]) = super::kern::getattr_counts(mnt);
+    let own = AttrSet { vol: vol::NAME | vol::CAPABILITIES | vol::ATTRIBUTES, ..Default::default() };
+    let zero = (0, 0);
+    Ok(VolInfo {
+        typenum: super::kern::BINDFS_TYPENUM,
+        typename: "bindfs".into(),
+        mntonname: mnt.on.into(),
+        mntfromname: super::kern::mount_from(mnt),
+        mnt_flag: mnt.flags(),
+        bsize,
+        iosize,
+        blocks,
+        bfree,
+        bavail,
+        fssubtype: 0,
+        caps,
+        attributes: [own, own],
+        uuid: [0; 16],
+        max_objcount: 0,
+        quota: 0,
+        reserved: 0,
+        create_time: zero,
+        modify_time: zero,
+        access_time: zero,
+        backup_time: zero,
+        unsupported: AttrSet { common: cmn::BKUPTIME, vol: vol::UUID | vol::OBJCOUNT | vol::FILECOUNT | vol::DIRCOUNT | vol::MAXOBJCOUNT | vol::QUOTA_SIZE | vol::RESERVED_SIZE, ..Default::default() },
+        objcount: 0,
+        filecount: 0,
+        dircount: 0,
+        vol_name: last(mnt.on).to_string(),
+        ext_security: false,
+        root,
+    })
+}
+
+/// A bindfs vnode's attributes: `bindfs_getattr`'s, the lower vnode's
+/// (`lower`, on its own mount) with the mount's fsid, and the root's file
+/// id, link id and parent id, and its children's parent id,
+/// `BIND_ROOT_INO`; its tag `VT_BINDFS`, and its name and paths its own.
+/// The mount keeps no extended security, so `vnode_getattr` asks for no
+/// ACL, owner UUID or group UUID.
+#[allow(clippy::too_many_arguments)]
+fn bind_vnode(pio: &PathIo<'_>, mnt: &Mount, path: &str, lower: &str, md: &Metadata, name: Option<&str>, want_children: bool, want_owner: bool) -> Result<Vn, Errno> {
+    use al::cmn;
+    let mut vn = vnode(pio, lower, md, name, want_children, want_owner, Some(mount_of(lower)))?;
+    let is_root = path == mnt.on;
+    vn.tag = VT_BINDFS;
+    vn.fsid = (mnt.fsid as u32, super::kern::BINDFS_TYPENUM);
+    if is_root {
+        vn.fileid = super::kern::BIND_ROOT_INO;
+    }
+    if is_root || crate::vfs::parent_of(path) == mnt.on {
+        vn.parentid = super::kern::BIND_ROOT_INO;
+    }
+    vn.name = match name {
+        Some(n) => n.to_string(),
+        None if is_root => last(mnt.on).to_string(),
+        None => last(path).to_string(),
+    };
+    vn.path = path.to_string();
+    vn.relpath = match path.strip_prefix(mnt.on) {
+        Some("") | None => "/".to_string(),
+        Some(r) => r.to_string(),
+    };
+    vn.is_mount_point = super::kern::is_mount_point(path);
+    vn.unsupported.common |= cmn::UUID | cmn::GRPUUID | cmn::EXTENDED_SECURITY;
+    Ok(vn)
+}
+
 /// A devfs vnode's attributes (`devfs_getattr`, then `vnode_getattr`'s and
 /// `vattr_get_alt_data`'s defaults): the node's owner, mode and times; 32-bit
 /// ids; the sizes allotted in the mount's 512-byte blocks; `MAXPHYSIO` for a
@@ -307,20 +432,12 @@ fn volume(pio: &PathIo<'_>, mnt: &'static Mount, want_owner: bool, want_caps: bo
     if mnt.fs == super::kern::Fs::Devfs {
         return devfs_volume(pio, mnt);
     }
+    if matches!(mnt.fs, super::kern::Fs::Bindfs { .. }) {
+        return bind_volume(pio, mnt, want_owner, want_caps);
+    }
     // The capabilities, of the volume's superblock as the kernel holds it
     // (super::disknode::caps_facts), when they are asked for.
-    let caps = if want_caps {
-        let index = super::kern::mount_volume(mnt).ok_or(Errno::EIO)?;
-        match super::disknode::caps_facts(index) {
-            Ok(f) => apfs_caps(&f, matches!(mnt.from, super::kern::From::Snapshot(_))),
-            Err(why) => {
-                super::note_unimplemented(format!("the capabilities of the volume mounted on {} (apfs_vfsop_getattr's f_capabilities, of its superblock): {why}", mnt.on));
-                return Err(Errno::EIO);
-            }
-        }
-    } else {
-        VolCaps::default()
-    };
+    let caps = if want_caps { fs_caps(mnt)? } else { VolCaps::default() };
     let md = pio.ns.metadata(mnt.on)?;
     let root = vnode(pio, mnt.on, &md, None, false, want_owner, Some(mnt))?;
     let from = super::kern::mount_from(mnt);
@@ -363,17 +480,19 @@ fn volume(pio: &PathIo<'_>, mnt: &'static Mount, want_owner: bool, want_caps: bo
 /// counts, `devfs_statfs`'s blocks, the capabilities and attributes it
 /// names; no times, file or directory counts, name, UUID, quota or
 /// reserve; no extended security.
+/// devfs's `f_capabilities`: VOL_CAP_FMT_SYMBOLICLINKS, _HARDLINKS,
+/// _NO_ROOT_TIMES, _CASE_SENSITIVE, _CASE_PRESERVING, _FAST_STATFS,
+/// _2TB_FILESIZE, _HIDDEN_FILES; of the interfaces, VOL_CAP_INT_ATTRLIST.
+/// Valid: the format bits through NO_VOLUME_SIZES, the interfaces through
+/// EXTENDED_ATTR.
+const DEVFS_CAPS: VolCaps = VolCaps { capabilities: [0x2f26, 0x2, 0, 0], valid: [0xffff, 0x7fff, 0, 0] };
+
 fn devfs_volume(pio: &PathIo<'_>, mnt: &Mount) -> Result<VolInfo, Errno> {
     use al::cmn;
     let md = pio.ns.metadata(mnt.on)?;
     let root = devfs_vnode(mnt, mnt.on, &md, None);
     let nodes = super::devfs::stats().0 as u32;
-    // VOL_CAP_FMT_SYMBOLICLINKS, _HARDLINKS, _NO_ROOT_TIMES,
-    // _CASE_SENSITIVE, _CASE_PRESERVING, _FAST_STATFS, _2TB_FILESIZE,
-    // _HIDDEN_FILES; of the interfaces, VOL_CAP_INT_ATTRLIST. Valid: the
-    // format bits through NO_VOLUME_SIZES, the interfaces through
-    // EXTENDED_ATTR.
-    let caps = VolCaps { capabilities: [0x2f26, 0x2, 0, 0], valid: [0xffff, 0x7fff, 0, 0] };
+    let caps = DEVFS_CAPS;
     let common = cmn::NAME
         | cmn::DEVID
         | cmn::FSID
@@ -903,7 +1022,8 @@ impl Kernel {
                 if want_access {
                     vi.root.user_access = self.darwin_user_access(mnt.on, &vi.root);
                 }
-                if vi.root.tag != VT_DEVFS {
+                // (an APFS volume's: devfs and bindfs give none of these)
+                if vi.root.tag == VT_APFS {
                     missing = volume_missing(alist);
                 }
                 al::getvolattrlist(alist, size, options, &vi)

@@ -413,6 +413,9 @@ impl Kernel {
         if f.mnt.is_some_and(|mnt| mnt.fs == super::kern::Fs::Devfs) {
             super::devfs::stat_fixup(&mut st, &f.md, &f.path);
         }
+        if let Some(mnt) = f.mnt {
+            super::kern::bind_stat_fixup(&mut st, mnt, &f.path);
+        }
         Ok((st.ino, st.size as u64))
     }
 
@@ -473,14 +476,16 @@ impl Kernel {
         self.darwin_vnop_ioctl_graft(&cryptex, gfs)
     }
 
-    /// `VNOP_IOCTL(FSIOC_GRAFT_FS)` of the image's vnode (APFS and devfs
-    /// are both `VFC_VFS64BITREADY`): APFS's for a file of one of the
+    /// `VNOP_IOCTL(FSIOC_GRAFT_FS)` of the image's vnode (APFS, devfs and
+    /// bindfs are all `VFC_VFS64BITREADY`): APFS's for a file of one of the
     /// container's volumes; devfs's `err_ioctl` (ENOTSUP) for a
-    /// directory or link of it, and the driver's `d_ioctl` for a device.
+    /// directory or link of it, and the driver's `d_ioctl` for a device;
+    /// bindfs's table has no ioctl, so `bindfs_default` (ENOTSUP).
     fn darwin_vnop_ioctl_graft(&mut self, vp: &Found, gfs: GraftFs) -> Result<(), Errno> {
         let mnt = vp.mnt.unwrap_or_else(|| super::kern::mount_of(&vp.path));
         match mnt.fs {
             super::kern::Fs::Devfs => self.darwin_devfs_vnop_ioctl(vp, "FSIOC_GRAFT_FS"),
+            super::kern::Fs::Bindfs { .. } => Err(Errno::EOPNOTSUPP),
             super::kern::Fs::Apfs => match super::kern::mount_volume(mnt) {
                 Some(volume) => self.darwin_apfs_handle_fsioc_graft(volume, vp, gfs),
                 None => {
@@ -497,6 +502,7 @@ impl Kernel {
         let mnt = vp.mnt.unwrap_or_else(|| super::kern::mount_of(&vp.path));
         match mnt.fs {
             super::kern::Fs::Devfs => self.darwin_devfs_vnop_ioctl(vp, "FSIOC_UNGRAFT_FS"),
+            super::kern::Fs::Bindfs { .. } => Err(Errno::EOPNOTSUPP),
             super::kern::Fs::Apfs => match super::kern::mount_volume(mnt) {
                 Some(volume) => self.darwin_apfs_handle_fsioc_ungraft(volume, vp),
                 None => {
@@ -814,7 +820,7 @@ impl Kernel {
         if !super::graftfs::grafts().is_empty() {
             // Into this kernel's file system now, as a call's entry takes
             // them (`take_system_mounts`): this runs at the process's start.
-            self.vfs.take_system_mounts();
+            self.darwin_take_system_mounts();
             return;
         }
         let Some(mnt) = super::kern::mounts().into_iter().find(|m| super::kern::is_preboot(m)) else { return };

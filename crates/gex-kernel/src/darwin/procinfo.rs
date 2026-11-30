@@ -1194,8 +1194,10 @@ impl Kernel {
                     let Ok(o) = super::vattr::get_on(&self.vfs, mnt, &path, &md, Some(file.handle.as_ref())) else { return Err(e::EIO) };
                     o
                 };
-                let st = crate::fs::Stat { uid: o.uid, gid: o.gid, mode: md.file_type.mode_bits() | o.mode, flags: o.flags, dev: u64::from(mnt.fsid as u32), ..Kernel::stat_from(&md) }.encode_darwin();
-                out.extend_from_slice(&vnode_info(&st, md.file_type, mnt.fsid as u32, super::kern::vfsstat::APFS_TYPENUM));
+                let mut st = crate::fs::Stat { uid: o.uid, gid: o.gid, mode: md.file_type.mode_bits() | o.mode, flags: o.flags, dev: u64::from(mnt.fsid as u32), ..Kernel::stat_from(&md) };
+                super::kern::bind_stat_fixup(&mut st, mnt, &path);
+                let st = st.encode_darwin();
+                out.extend_from_slice(&vnode_info(&st, md.file_type, mnt.fsid as u32, super::kern::fs_typenum(mnt)));
                 if kind == Info::VnodePath {
                     let mut p = [0u8; MAXPATHLEN];
                     let n = path.len().min(MAXPATHLEN - 1);

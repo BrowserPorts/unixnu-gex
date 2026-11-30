@@ -32,10 +32,11 @@ fn apfs_filesec() -> [u8; FILESEC_SIZE] {
 }
 
 /// Whether a vnode's mount (the one a descriptor was opened on, or the
-/// one a path is on) is devfs, whose volume keeps no extended security (as
-/// `pathconf`'s `_PC_EXTENDED_SECURITY_NP` says).
-fn on_devfs(mnt: &super::kern::Mount) -> bool {
-    mnt.fs == super::kern::Fs::Devfs
+/// one a path is on) keeps no extended security (no
+/// `MNTK_EXTENDED_SECURITY`, as `pathconf`'s `_PC_EXTENDED_SECURITY_NP`
+/// says), so `vnode_getattr` asks for no ACL: devfs's, and bindfs's.
+fn without_extended_security(mnt: &super::kern::Mount) -> bool {
+    matches!(mnt.fs, super::kern::Fs::Devfs | super::kern::Fs::Bindfs { .. })
 }
 
 impl Kernel {
@@ -70,7 +71,7 @@ impl Kernel {
                     let dir = self.vfs.canonical(&crate::vfs::parent_of(&abs));
                     format!("{}/{}", dir.trim_end_matches('/'), crate::vfs::basename(&abs))
                 };
-                !on_devfs(super::kern::mount_of(&canon))
+                !without_extended_security(super::kern::mount_of(&canon))
             }
             // fstat goes on to the file security after the struct's copyout,
             // even a failed one, and a copyout of the security is then the
@@ -84,7 +85,7 @@ impl Kernel {
                     return r;
                 }
                 let file = self.fds.get(a[0] as i32)?;
-                self.darwin_vnode_of(&file).is_some() && !on_devfs(super::kern::mount_of_file(&file))
+                self.darwin_vnode_of(&file).is_some() && !without_extended_security(super::kern::mount_of_file(&file))
             }
         };
         if !filesec {

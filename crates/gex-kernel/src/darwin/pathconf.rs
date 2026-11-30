@@ -55,9 +55,17 @@ enum Fs {
     Spec,
     /// A directory of devfs.
     Devfs,
+    /// Any vnode of a bindfs mount (`bind_getnewvnode` gives every type
+    /// bindfs's own operations).
+    Bindfs,
 }
 
-fn fs_of(path: &str, ty: FileType) -> Fs {
+/// Whose `VNOP_PATHCONF` answers for the vnode at `path` of type `ty` on
+/// mount `mnt`.
+fn fs_of(path: &str, ty: FileType, mnt: &super::kern::Mount) -> Fs {
+    if matches!(mnt.fs, super::kern::Fs::Bindfs { .. }) {
+        return Fs::Bindfs;
+    }
     match ty {
         FileType::CharDevice | FileType::BlockDevice => Fs::Spec,
         FileType::Fifo => Fs::Fifo,
@@ -67,23 +75,26 @@ fn fs_of(path: &str, ty: FileType) -> Fs {
 }
 
 /// `vn_pathconf`: `AD_XATTR_SIZE_BITS` for a volume without native extended
-/// attributes, as devfs is.
+/// attributes, as devfs is, and bindfs (`bindfs_vfs_getattr` reports no
+/// interface capabilities); `MNTK_EXTENDED_SECURITY` APFS's alone of these
+/// (bindfs's mount sets none).
 fn vn_pathconf(fs: Fs, name: i32) -> Result<u64, Errno> {
     use pc::*;
     Ok(match name {
-        EXTENDED_SECURITY_NP => u64::from(!matches!(fs, Fs::Spec | Fs::Devfs)),
+        EXTENDED_SECURITY_NP => u64::from(!matches!(fs, Fs::Spec | Fs::Devfs | Fs::Bindfs)),
         AUTH_OPAQUE_NP => 0,
         SYMLINKS_2 | ALLOC_SIZE_MIN | ASYNC_IO => 1,
         PRIO_IO | SYNC_IO => 0,
         REC_INCR_XFER_SIZE | REC_MIN_XFER_SIZE | REC_XFER_ALIGN => 4096,
         REC_MAX_XFER_SIZE => 65536,
         SYMLINK_MAX => 255,
-        XATTR_SIZE_BITS if matches!(fs, Fs::Spec | Fs::Devfs) => 31,
+        XATTR_SIZE_BITS if matches!(fs, Fs::Spec | Fs::Devfs | Fs::Bindfs) => 31,
         _ => return vnop_pathconf(fs, name),
     })
 }
 
-/// A file system's `VNOP_PATHCONF`.
+/// A file system's `VNOP_PATHCONF`; bindfs's, `bindfs_pathconf`, answers
+/// none.
 fn vnop_pathconf(fs: Fs, name: i32) -> Result<u64, Errno> {
     use pc::*;
     Ok(match (fs, name) {
@@ -112,7 +123,8 @@ impl Kernel {
         let given = std::str::from_utf8(&raw).map_err(|_| Errno::EINVAL)?;
         let abs = self.path_io().at_path_str(super::bsd::dirfd(super::bsd::AT_FDCWD as u64) as i32, given)?;
         let md = self.vfs.metadata(&abs)?;
-        vn_pathconf(fs_of(&abs, md.file_type), name)
+        let at = self.vfs.canonical(&abs);
+        vn_pathconf(fs_of(&at, md.file_type, super::kern::mount_of(&at)), name)
     }
 
     /// `fpathconf(fd, name)`: a socket and a pipe answer only for PIPE_BUF,
@@ -127,7 +139,7 @@ impl Kernel {
         if Arc::clone(&file.handle).as_kqueue().is_some() || Arc::clone(&file.handle).as_posix_shm().is_some() {
             return Err(Errno::EINVAL);
         }
-        vn_pathconf(fs_of(&file.path, ty?), name)
+        vn_pathconf(fs_of(&file.path, ty?, super::kern::mount_of_file(&file)), name)
     }
 
     /// `freadlink(fd, buf, bufsize)`: the link an O_SYMLINK open holds.

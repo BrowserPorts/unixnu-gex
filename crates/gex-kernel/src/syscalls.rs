@@ -4337,6 +4337,9 @@ impl PathIo<'_> {
                 if p.starts_with('/') && on(p).fs == crate::darwin::kern::Fs::Devfs {
                     crate::darwin::devfs::stat_fixup(&mut st, md, p);
                 }
+                if p.starts_with('/') {
+                    crate::darwin::kern::bind_stat_fixup(&mut st, on(p), p);
+                }
             }
             // Sandbox's getattr check zeroed the vnode's times (its
             // creation, access, modification and change times).
@@ -11815,7 +11818,7 @@ impl Kernel {
             // In the page, what other processes changed of the system's
             // mount list first, the mounts they made among it.
             crate::darwin::mountlist::follow();
-            self.vfs.take_system_mounts();
+            self.darwin_take_system_mounts();
         }
         self.vfs.enter_cwd(self.fs_of(me).get_call());
         let out = self.syscall_inner(m, pc);

@@ -952,7 +952,9 @@ fn install(mm: &crate::mem::Mm, m: &mut GuestMem<'_>, c: &Contents, mp: &Mapping
 }
 
 /// A mapping's bytes in place: its entry in the task's map, at its initial
-/// protection.
+/// protection. An entry the region replaced (its slide given after it was
+/// made) keeps the task's entry it had: the task's map nests the region's
+/// submap, which the slide does not change.
 fn installed(mm: &crate::mem::Mm, mp: &Mapping, start: u64, len: u64) {
     let mut pr = 0;
     if mp.init_prot & prot::READ != 0 {
@@ -966,7 +968,9 @@ fn installed(mm: &crate::mem::Mm, mp: &Mapping, start: u64, len: u64) {
     }
     let name = if matches!(mp.source, Source::File { .. }) { "[shared-cache]" } else { "[shared-cache-data]" };
     let mut mm = mm.lock();
-    mm.insert(start, start + len, pr, name);
+    if !mm.vma_at(start).is_some_and(|v| v.start == start && v.end == start + len && v.prot == pr && v.name == name) {
+        mm.insert(start, start + len, pr, name);
+    }
     // A writable entry's pages are the region's until the task writes
     // one: the task's entry for the region is the submap entered
     // copy-on-write, so its first store to each faults

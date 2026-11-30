@@ -911,7 +911,7 @@ fn install(mm: &crate::mem::Mm, m: &mut GuestMem<'_>, c: &Contents, mp: &Mapping
             }
             // Another process of the page mapped these bytes already: the
             // same file's, at the same slide.
-            let key = REGION_STORE.get().map(|_| store_key(c, f, *offset, len, mp.slide.as_ref().map(|v| v.as_slice())));
+            let key = REGION_STORE.get().map(|_| store_key(c, f, *offset, len, mp.slide.as_ref().map(|v| v.as_slice()))).transpose().map_err(|e| format!("a shared region mapping of {}: {e}", f.path))?;
             if let (Some(st), Some(k)) = (REGION_STORE.get(), &key) {
                 if (st.find)(k, len).is_some_and(|at| (st.get)(at, start, len)) {
                     return Ok(installed(mm, mp, start, len));
@@ -922,17 +922,17 @@ fn install(mm: &crate::mem::Mm, m: &mut GuestMem<'_>, c: &Contents, mp: &Mapping
                     let mapped = f.handle.host_fd().is_some_and(|fd| offset + len <= fsize && m.map_file(start, len, fd, *offset).unwrap_or(false));
                     if !mapped {
                         let mut b = vec![0u8; len as usize];
-                        read_full(f.handle.as_ref(), *offset, &mut b);
+                        read_full(f.handle.as_ref(), *offset, &mut b).map_err(|e| format!("a shared region mapping of {}: {e}", f.path))?;
                         m.write(start, &b).map_err(|e| format!("writing {start:#x}: {e:?}"))?;
                     }
                 }
                 Some(info) => {
-                    let key = slid_name(c, f, *offset, len, info);
+                    let key = slid_name(c, f, *offset, len, info).map_err(|e| format!("a shared region mapping of {}: {e}", f.path))?;
                     let kept = key.as_ref().and_then(|p| std::fs::File::open(p).ok()).filter(|h| h.metadata().is_ok_and(|md| md.len() == len));
                     let mapped = kept.is_some_and(|h| map_kept(m, start, len, &h));
                     if !mapped {
                         let mut b = vec![0u8; len as usize];
-                        read_full(f.handle.as_ref(), *offset, &mut b);
+                        read_full(f.handle.as_ref(), *offset, &mut b).map_err(|e| format!("a shared region mapping of {}: {e}", f.path))?;
                         gex_ld::dsc::apply_slide(&mut b, info, u64::from(c.slide)).map_err(|e| format!("sliding {}: {e}", f.path))?;
                         m.write(start, &b).map_err(|e| format!("writing {start:#x}: {e:?}"))?;
                         if let Some(p) = key {
@@ -1002,10 +1002,10 @@ pub fn set_region_store(s: RegionStore) {
 
 /// What names a mapping's bytes: its cache file's UUID, its place and
 /// length in it, and a slid mapping's slide information and slide.
-fn store_key(c: &Contents, f: &File, offset: u64, len: u64, info: Option<&[u8]>) -> Vec<u8> {
+fn store_key(c: &Contents, f: &File, offset: u64, len: u64, info: Option<&[u8]>) -> Result<Vec<u8>, String> {
     use sha2::Digest;
     let mut uuid = [0u8; 16];
-    read_full(f.handle.as_ref(), 0x58, &mut uuid);
+    read_full(f.handle.as_ref(), 0x58, &mut uuid).map_err(|e| format!("its UUID: {e}"))?;
     let mut h = sha2::Sha256::new();
     h.update(b"gex dsc region 1\0");
     h.update(uuid);
@@ -1018,7 +1018,7 @@ fn store_key(c: &Contents, f: &File, offset: u64, len: u64, info: Option<&[u8]>)
     } else {
         h.update([0u8]);
     }
-    h.finalize().to_vec()
+    Ok(h.finalize().to_vec())
 }
 
 /// A removed entry out of a task's memory and its map (through the kernel's
@@ -1028,23 +1028,27 @@ fn uninstall(mm: &crate::mem::Mm, m: &mut GuestMem<'_>, mp: &Mapping) {
     let _ = mm.lock().unmap(mp.address, mp.size);
 }
 
-fn read_full(h: &dyn FileHandle, at: u64, b: &mut [u8]) {
+/// `b` filled from the file at `at`: what stopped it short (a read's
+/// error, or the file's end) is the error.
+fn read_full(h: &dyn FileHandle, at: u64, b: &mut [u8]) -> Result<(), String> {
     let mut got = 0;
     while got < b.len() {
         match h.read_at(at + got as u64, &mut b[got..]) {
-            Ok(0) | Err(_) => break,
+            Ok(0) => return Err(format!("reading {:#x} bytes at {at:#x}: the file ends at {:#x}", b.len(), at + got as u64)),
+            Err(e) => return Err(format!("reading {:#x} bytes at {at:#x}: {e:?} at {:#x}", b.len(), at + got as u64)),
             Ok(n) => got += n as usize,
         }
     }
+    Ok(())
 }
 
 /// The file a slid mapping is kept in: named by the cache file's UUID, the
 /// mapping, its slide info and the slide.
-fn slid_name(c: &Contents, f: &File, offset: u64, len: u64, info: &[u8]) -> Option<std::path::PathBuf> {
+fn slid_name(c: &Contents, f: &File, offset: u64, len: u64, info: &[u8]) -> Result<Option<std::path::PathBuf>, String> {
     use sha2::Digest;
-    let dir = SLID_DIR.get()?()?;
+    let Some(dir) = SLID_DIR.get().and_then(|d| d()) else { return Ok(None) };
     let mut uuid = [0u8; 16];
-    read_full(f.handle.as_ref(), 0x58, &mut uuid);
+    read_full(f.handle.as_ref(), 0x58, &mut uuid).map_err(|e| format!("its UUID: {e}"))?;
     let mut h = sha2::Sha256::new();
     h.update(b"gex dsc slid 1\0");
     h.update(uuid);
@@ -1052,7 +1056,7 @@ fn slid_name(c: &Contents, f: &File, offset: u64, len: u64, info: &[u8]) -> Opti
     h.update(len.to_le_bytes());
     h.update(info);
     let hex: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
-    Some(dir.join(format!("{hex}-{:x}.slid", c.slide)))
+    Ok(Some(dir.join(format!("{hex}-{:x}.slid", c.slide))))
 }
 
 /// Keep a mapping's slid bytes for the boot's next task (written whole,
@@ -1197,7 +1201,7 @@ impl Kernel {
         // The header and the tables it points at (dyld reads the first
         // page; the image list a main cache names is past it).
         let mut head = vec![0u8; md.size.min(8 << 20) as usize];
-        read_full(handle.as_ref(), 0, &mut head);
+        read_full(handle.as_ref(), 0, &mut head).map_err(|e| format!("{path}: its header: {e}"))?;
         let h = dsc::parse_header(&head).map_err(|e| format!("{path}: {e}"))?;
         let u64_at = |o: usize| u64::from_le_bytes(head[o..o + 8].try_into().unwrap());
         let (cs_offset, cs_size) = (u64_at(0x28), u64_at(0x30));
@@ -1205,7 +1209,7 @@ impl Kernel {
             return Err(format!("{path}: shared cache code signature size is invalid"));
         }
         let mut blob = vec![0u8; cs_size as usize];
-        read_full(handle.as_ref(), cs_offset, &mut blob);
+        read_full(handle.as_ref(), cs_offset, &mut blob).map_err(|e| format!("{path}: its code signature: {e}"))?;
         let (_, end) = super::codesign::add_blob(vnode, 0, &blob).map_err(|e| format!("{path}: code signature registration for shared cache failed ({e:?})"))?;
         if end < cs_offset {
             return Err(format!("{path}: code signature does not cover entire shared cache file"));

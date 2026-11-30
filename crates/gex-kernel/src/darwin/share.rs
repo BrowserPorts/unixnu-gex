@@ -740,6 +740,8 @@ pub enum Whole {
     Personas = 1,
     /// The mount list and its mounts' states ([`super::mountlist`]).
     Mounts = 2,
+    /// The disks' opens ([`super::dkopen`]).
+    Disks = 3,
 }
 
 impl Whole {
@@ -748,6 +750,7 @@ impl Whole {
             0 => Some(Whole::Jetsam),
             1 => Some(Whole::Personas),
             2 => Some(Whole::Mounts),
+            3 => Some(Whole::Disks),
             _ => None,
         }
     }
@@ -757,6 +760,7 @@ impl Whole {
             Whole::Jetsam => "the jetsam table",
             Whole::Personas => "the persona registry",
             Whole::Mounts => "the mount list",
+            Whole::Disks => "the table of the disks' opens",
         }
     }
 }
@@ -801,7 +805,8 @@ pub(crate) fn whole_exited(pid: i32) -> bool {
     let a = system_procs().is_some_and(|p| super::memorystatus::system_exited(p, pid));
     let b = super::persona::system_exited(pid);
     let c = super::mountlist::system_exited(pid);
-    a || b || c
+    let d = super::dkopen::system_exited(pid);
+    a || b || c || d
 }
 
 /// The loss of what process `pid`'s kernel call changed of `what`, which
@@ -1140,6 +1145,7 @@ pub fn serve(op: u32, req: &[u8], out: &mut [u8]) -> i64 {
                 },
                 Whole::Personas => super::persona::system_take(pid, call, room),
                 Whole::Mounts => super::mountlist::system_take(pid, call, room),
+                Whole::Disks => super::dkopen::system_take(pid, call, room),
             };
             match got {
                 Taking::Held => -11,
@@ -1161,6 +1167,7 @@ pub fn serve(op: u32, req: &[u8], out: &mut [u8]) -> i64 {
                 },
                 Whole::Personas => super::persona::system_put(pid, &req[5..]),
                 Whole::Mounts => super::mountlist::system_put(pid, &req[5..]),
+                Whole::Disks => super::dkopen::system_put(pid, &req[5..]),
             };
             match r {
                 Ok(()) => 0,

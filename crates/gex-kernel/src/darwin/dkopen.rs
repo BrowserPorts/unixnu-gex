@@ -164,14 +164,228 @@ struct Table {
 static TABLE: Mutex<Option<Result<Table, String>>> = Mutex::new(None);
 
 /// The table as the kernel leaves it when the first process starts: the
-/// root mount's two `bdevvp` opens made ([`boot`]).
+/// root mount's two `bdevvp` opens made ([`boot`]). In the page the table
+/// is the system's, which XNU keeps once for every process (a mount's open
+/// of its device, made by one process, is every process's): the global
+/// kernel's, taken whole for the call ([`super::share::take_whole`]) and
+/// given back with what it changed; made from the boot when no process has
+/// given it yet.
 fn with<R>(f: impl FnOnce(&mut Table) -> Result<R, Refused>) -> Result<R, Refused> {
+    if let Some(b) = super::share::take_whole(super::share::Whole::Disks, "kernel call") {
+        let mut t = if b.is_empty() {
+            match boot() {
+                Ok(t) => t,
+                Err(e) => {
+                    super::share::give_whole(super::share::Whole::Disks, &[]);
+                    return Err(Refused::Unmodelled(e));
+                }
+            }
+        } else {
+            match Table::of_bytes(&b) {
+                Ok(t) => t,
+                Err(e) => panic!("gex: the global kernel's table of the disks' opens is not one ({e:?})"),
+            }
+        };
+        let r = f(&mut t);
+        super::share::give_whole(super::share::Whole::Disks, &t.to_bytes());
+        return r;
+    }
     let mut g = TABLE.lock().unwrap_or_else(|e| e.into_inner());
     let t = g.get_or_insert_with(boot);
     match t {
         Ok(t) => f(t),
         Err(e) => Err(Refused::Unmodelled(e.clone())),
     }
+}
+
+use super::ipc::wire::{Bad, Get, Put};
+
+fn put_media(p: &mut Put, m: Media) {
+    match m {
+        Media::Whole => p.u8(0),
+        Media::Partition => p.u8(1),
+        Media::Container => p.u8(2),
+        Media::Volume(i) => {
+            p.u8(3);
+            p.u32(i);
+        }
+        Media::Firmware => p.u8(4),
+    }
+}
+
+fn get_media(g: &mut Get) -> Result<Media, Bad> {
+    Ok(match g.u8()? {
+        0 => Media::Whole,
+        1 => Media::Partition,
+        2 => Media::Container,
+        3 => Media::Volume(g.u32()?),
+        4 => Media::Firmware,
+        _ => return Err(g.bad("a medium")),
+    })
+}
+
+fn put_client(p: &mut Put, c: Client) {
+    match c {
+        Client::Bsd(m) => {
+            p.u8(0);
+            put_media(p, m);
+        }
+        Client::Media(m) => {
+            p.u8(1);
+            put_media(p, m);
+        }
+        Client::Gpt => p.u8(2),
+        Client::Scheme => p.u8(3),
+        Client::Container => p.u8(4),
+        Client::Driver => p.u8(5),
+    }
+}
+
+fn get_client(g: &mut Get) -> Result<Client, Bad> {
+    Ok(match g.u8()? {
+        0 => Client::Bsd(get_media(g)?),
+        1 => Client::Media(get_media(g)?),
+        2 => Client::Gpt,
+        3 => Client::Scheme,
+        4 => Client::Container,
+        5 => Client::Driver,
+        _ => return Err(g.bad("a client of an open")),
+    })
+}
+
+fn put_clients(p: &mut Put, l: &[Client]) {
+    p.len(l.len());
+    for &c in l {
+        put_client(p, c);
+    }
+}
+
+fn get_clients(g: &mut Get) -> Result<Vec<Client>, Bad> {
+    let n = g.len()?;
+    (0..n).map(|_| get_client(g)).collect()
+}
+
+fn put_scheme(p: &mut Put, s: &SchemeOpens) {
+    put_clients(p, &s.readers);
+    put_clients(p, &s.writers);
+    p.u32(s.level);
+}
+
+fn get_scheme(g: &mut Get) -> Result<SchemeOpens, Bad> {
+    Ok(SchemeOpens { readers: get_clients(g)?, writers: get_clients(g)?, level: g.u32()? })
+}
+
+impl Table {
+    fn to_bytes(&self) -> Vec<u8> {
+        let mut p = Put(Vec::new());
+        p.len(self.minors.len());
+        for s in &self.minors {
+            p.u32(s.bdev_open);
+            p.u32(s.bdev_level);
+            p.u32(s.cdev_open);
+            p.u32(s.cdev_level);
+        }
+        p.len(self.media.len());
+        for m in &self.media {
+            p.len(m.clients.len());
+            for &(c, a) in &m.clients {
+                put_client(&mut p, c);
+                p.u32(a);
+            }
+            p.u32(m.level);
+        }
+        put_scheme(&mut p, &self.gpt);
+        put_scheme(&mut p, &self.scheme);
+        put_scheme(&mut p, &self.container);
+        put_clients(&mut p, &self.driver);
+        p.opt(self.device_owner, put_client);
+        p.bool(self.root);
+        p.0
+    }
+
+    fn of_bytes(b: &[u8]) -> Result<Table, Bad> {
+        let g = &mut Get::new(b);
+        let n = g.len()?;
+        let mut minors = Vec::with_capacity(n);
+        for _ in 0..n {
+            minors.push(MinorSlot { bdev_open: g.u32()?, bdev_level: g.u32()?, cdev_open: g.u32()?, cdev_level: g.u32()? });
+        }
+        let n = g.len()?;
+        let mut media = Vec::with_capacity(n);
+        for _ in 0..n {
+            let k = g.len()?;
+            let mut clients = Vec::with_capacity(k);
+            for _ in 0..k {
+                clients.push((get_client(g)?, g.u32()?));
+            }
+            media.push(MediaOpens { clients, level: g.u32()? });
+        }
+        let t = Table { minors, media, gpt: get_scheme(g)?, scheme: get_scheme(g)?, container: get_scheme(g)?, driver: get_clients(g)?, device_owner: g.opt(get_client)?, root: g.bool()? };
+        if !g.done() {
+            return Err(g.bad("bytes past the table"));
+        }
+        if t.minors.len() != super::storage::MEDIA || t.media.len() != super::storage::MEDIA {
+            return Err(g.bad("a slot for each medium"));
+        }
+        Ok(t)
+    }
+}
+
+/// The system's table, as the global kernel keeps it: the bytes its last
+/// holder gave back (none before the first), and who holds it.
+struct System {
+    bytes: Vec<u8>,
+    taken: Option<(i32, String)>,
+}
+
+static SYSTEM: Mutex<System> = Mutex::new(System { bytes: Vec::new(), taken: None });
+
+fn system() -> std::sync::MutexGuard<'static, System> {
+    SYSTEM.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A process of the page takes the system's table (the global kernel's),
+/// in its kernel call `call`, with `room` bytes for it.
+pub(crate) fn system_take(pid: i32, call: String, room: usize) -> super::share::Taking {
+    use super::share::Taking;
+    let mut s = system();
+    if s.taken.is_some() {
+        return Taking::Held;
+    }
+    if s.bytes.len() > room {
+        return Taking::Long(s.bytes.len());
+    }
+    s.taken = Some((pid, call));
+    Taking::Got(s.bytes.clone())
+}
+
+/// Its holder gives it back: the table as it left it (none, when the boot's
+/// opens could not be made). `EINVAL` from a process that does not hold
+/// it, or for bytes that are not a table.
+pub(crate) fn system_put(pid: i32, b: &[u8]) -> Result<(), i64> {
+    let mut s = system();
+    if !s.taken.as_ref().is_some_and(|(p, _)| *p == pid) {
+        return Err(22);
+    }
+    if !b.is_empty() {
+        Table::of_bytes(b).map_err(|_| 22)?;
+    }
+    s.bytes = b.to_vec();
+    s.taken = None;
+    Ok(())
+}
+
+/// Process `pid` of the page has exited: the table, if it held it, as it
+/// was last given back, the loss recorded. Whether it held it.
+pub(crate) fn system_exited(pid: i32) -> bool {
+    let mut s = system();
+    if !s.taken.as_ref().is_some_and(|(p, _)| *p == pid) {
+        return false;
+    }
+    let (_, call) = s.taken.take().expect("held");
+    drop(s);
+    super::share::note_lost(pid, &super::share::lost_in_call(pid, "the table of the disks' opens", &call));
+    true
 }
 
 /// The kernel's opens at boot. `vfs_mountroot`'s `bdevvp(rootdev)` opens
@@ -707,5 +921,27 @@ mod tests {
         let b = boot_in(super::super::kern::BootState::Booted).expect("a booted system's opens");
         assert_eq!(b.container.writers, vec![Client::Media(sys), Client::Media(preboot)]);
         assert_eq!(b.minors[minor_of(preboot)].bdev_level, t.minors[minor_of(preboot)].bdev_level);
+    }
+
+    #[test]
+    fn the_table_goes_through_the_bytes_and_is_held_by_one() {
+        use super::super::share::Taking;
+        let mut t = boot_in(super::super::kern::BootState::Booted).expect("a booted system's opens");
+        dkopen_in(&mut t, minor_of(Media::Volume(2)) as u32, FREAD, false).unwrap();
+        let b = t.to_bytes();
+        let back = Table::of_bytes(&b).expect("a table");
+        assert_eq!(format!("{back:?}"), format!("{t:?}"));
+        assert!(Table::of_bytes(&b[..b.len() - 1]).is_err());
+        // The global kernel's: none before the first give-back, one holder
+        // at a time, a give-back only from it.
+        assert!(matches!(system_take(5, "open".into(), 1 << 16), Taking::Got(ref g) if g.is_empty()));
+        assert!(matches!(system_take(6, "open".into(), 1 << 16), Taking::Held));
+        assert_eq!(system_put(6, &b), Err(22));
+        assert_eq!(system_put(5, &b[..3]), Err(22));
+        assert_eq!(system_put(5, &b), Ok(()));
+        assert!(matches!(system_take(6, "close".into(), 4), Taking::Long(n) if n == b.len()));
+        assert!(matches!(system_take(6, "close".into(), 1 << 16), Taking::Got(ref g) if *g == b));
+        assert!(system_exited(6));
+        assert!(!system_exited(6));
     }
 }

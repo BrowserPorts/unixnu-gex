@@ -195,9 +195,39 @@ impl Mount {
         self.state().flags
     }
 
-    /// What of it changes, locked.
-    pub fn state(&self) -> std::sync::MutexGuard<'_, MountState> {
-        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    /// What of it changes, locked: a change to it only inside a hold of
+    /// the system's mount list ([`super::mountlist::hold`]).
+    pub fn state(&self) -> StateGuard<'_> {
+        StateGuard(self.state.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    /// Its state as it is now.
+    pub(crate) fn state_copy(&self) -> MountState {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Its state as the system's mount list has it
+    /// ([`super::mountlist`]).
+    fn set_state(&self, s: MountState) {
+        *self.state.lock().unwrap_or_else(|e| e.into_inner()) = s;
+    }
+}
+
+/// A mount's state, locked ([`Mount::state`]): read freely, changed only
+/// where the change is the system's ([`super::mountlist::assert_held`]).
+pub struct StateGuard<'a>(std::sync::MutexGuard<'a, MountState>);
+
+impl std::ops::Deref for StateGuard<'_> {
+    type Target = MountState;
+    fn deref(&self) -> &MountState {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for StateGuard<'_> {
+    fn deref_mut(&mut self) -> &mut MountState {
+        super::mountlist::assert_held("a change to a mount's state");
+        &mut self.0
     }
 }
 
@@ -402,11 +432,63 @@ fn every_mount() -> Vec<&'static Mount> {
             return l.clone();
         }
     }
+    if super::share::remote().is_some() {
+        // In the page, the system's, taken up (made from the boot when no
+        // process has given it yet).
+        drop(super::mountlist::hold());
+    } else {
+        fill_boot_mounts();
+    }
+    MOUNT_LIST.read().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// [`every_mount`] as this process holds it, without taking the system's.
+pub(crate) fn every_mount_here() -> Vec<&'static Mount> {
+    MOUNT_LIST.read().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// How many of the mount list's mounts are the boot's ([`boot_mounts`]).
+static BOOT_MOUNTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// How many of the mount list's mounts are the boot's.
+pub(crate) fn boot_mount_count() -> usize {
+    BOOT_MOUNTS.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// An empty mount list made the boot's ([`boot_mounts`]).
+pub(crate) fn fill_boot_mounts() {
     let mut l = MOUNT_LIST.write().unwrap_or_else(|e| e.into_inner());
     if l.is_empty() {
         l.extend(boot_mounts().into_iter().map(|m| &*Box::leak(Box::new(m))));
+        BOOT_MOUNTS.store(l.len(), std::sync::atomic::Ordering::Release);
     }
-    l.clone()
+}
+
+/// The system's mount list taken up ([`super::mountlist`]): `got`, each
+/// mount's record and state in the list's order, its first `boot` the
+/// boot's. Each mount this process has gets its state (the same mount, in
+/// the same place); each it has not is appended. The mounts appended,
+/// which another process made (or made from the boot).
+pub(crate) fn take_up_mounts(boot: usize, got: Vec<(String, From, u64, Fs, Option<super::volattrs::Vol>, u32, MountState)>) -> Result<Vec<&'static Mount>, String> {
+    let mut l = MOUNT_LIST.write().unwrap_or_else(|e| e.into_inner());
+    if got.len() < l.len() || boot > got.len() {
+        return Err(format!("{} mounts ({} the boot's) for this process's {}: the list only grows", got.len(), boot, l.len()));
+    }
+    let mut added = Vec::new();
+    for (i, (on, from, fsid, fs, vol, owner, state)) in got.into_iter().enumerate() {
+        if let Some(m) = l.get(i) {
+            if m.on != on || m.from != from || m.fsid != fsid {
+                return Err(format!("its mount {i} on {on} for this process's on {}", m.on));
+            }
+            m.set_state(state);
+            continue;
+        }
+        let m: &'static Mount = Box::leak(Box::new(Mount { on: Box::leak(on.into_boxed_str()), from, fsid, fs, vol, owner, state: std::sync::Mutex::new(state) }));
+        l.push(m);
+        added.push(m);
+    }
+    BOOT_MOUNTS.store(boot, std::sync::atomic::Ordering::Release);
+    Ok(added)
 }
 
 /// The mounts, in the order of the mount list (`mount_list_remove` has
@@ -422,6 +504,10 @@ pub fn mount_count() -> usize {
         if !l.is_empty() {
             return l.len();
         }
+    }
+    // In the page, the system's count, without taking the list up here.
+    if let Some(n) = super::mountlist::system_count() {
+        return n;
     }
     every_mount().len()
 }
@@ -443,6 +529,7 @@ pub fn mount_of_seen(path: &str, seen: usize) -> &'static Mount {
 /// `mount_list_remove` at the end of an unmount: the mount is off the
 /// list, `MNT_LDEAD`, and the list's generation moves.
 pub fn mount_list_remove(mnt: &Mount) {
+    super::mountlist::assert_held("mount_list_remove");
     mnt.state().lflag |= MNT_LDEAD;
     MOUNT_GENERATION.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
 }
@@ -455,6 +542,7 @@ pub fn mount_of_file(file: &crate::file::OpenFile) -> &'static Mount {
 
 /// Put `mnt` at the end of the mount list (`mount_list_add`).
 pub fn mount_list_add(mnt: Mount) -> &'static Mount {
+    super::mountlist::assert_held("mount_list_add");
     every_mount();
     let mnt: &'static Mount = Box::leak(Box::new(mnt));
     MOUNT_LIST.write().unwrap_or_else(|e| e.into_inner()).push(mnt);
@@ -468,12 +556,19 @@ static MOUNT_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomi
 /// `mount_generation++`: an unmount under way makes the name cache's
 /// copies of mount points stale.
 pub fn bump_mount_generation() {
+    super::mountlist::assert_held("a change to the mount generation");
     MOUNT_GENERATION.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
 }
 
 /// How many times the mount list has changed.
 pub fn mount_generation() -> u64 {
     MOUNT_GENERATION.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// The mount generation as the system's mount list has it
+/// ([`super::mountlist`]).
+pub(crate) fn set_mount_generation(g: u64) {
+    MOUNT_GENERATION.store(g, std::sync::atomic::Ordering::Release);
 }
 
 /// Whether something is mounted on `path` (a covered vnode's
@@ -656,6 +751,7 @@ pub fn fs_name(mnt: &Mount) -> &'static [u8] {
 /// `vfs_update_vfsstat`: the mount's counts asked of its filesystem anew
 /// and kept.
 fn refresh_stat(mnt: &Mount) -> Counts {
+    let _system = super::mountlist::hold();
     let c = counts(mnt);
     mnt.state().stat = Some([c.blocks, c.bfree, c.bavail, c.files, c.ffree]);
     c

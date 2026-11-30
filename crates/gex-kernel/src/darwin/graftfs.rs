@@ -1095,6 +1095,21 @@ pub fn add(g: Graft, devc: u8, handed: u64) -> Arc<Graft> {
     g
 }
 
+/// Every host volume's counters ([`counters`]): its slot, its graft device
+/// counter and the identifiers handed out.
+pub(crate) fn all_counters() -> Vec<(u32, u8, u64)> {
+    COUNTERS.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// The grafts another process of the page made, appended in the system's
+/// order, with every host volume's counters as the system's mount list has
+/// them ([`super::mountlist`]).
+pub(crate) fn take_up(made: Vec<Graft>, counters: Vec<(u32, u8, u64)>) {
+    let mut g = GRAFTS.lock().unwrap_or_else(|e| e.into_inner());
+    g.extend(made.into_iter().map(Arc::new));
+    *COUNTERS.lock().unwrap_or_else(|e| e.into_inner()) = counters;
+}
+
 /// Open the container in an image and its volume at fs index 0
 /// (`apfs_graft`'s nx mount, 0xfffffff006738928, and apfs mount,
 /// 0xfffffff006716274): none at index 0 is ENOENT.

@@ -1463,6 +1463,16 @@ static SYSTEM_MOUNTS: std::sync::Mutex<Vec<(String, Arc<dyn FileSystem>)>> = std
 /// How many mounts [`SYSTEM_MOUNTS`] holds, read without its lock.
 static SYSTEM_MOUNT_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+/// A mount another process of the page made, put in [`SYSTEM_MOUNTS`] for
+/// this process's tables to take at their next call: in the page each
+/// process has a table of its own, and the system's mount list
+/// (`darwin::mountlist`) says what the others mounted.
+pub fn add_system_mount(at: &str, fs: Arc<dyn FileSystem>) {
+    let mut all = SYSTEM_MOUNTS.lock().unwrap_or_else(|e| e.into_inner());
+    all.push((at.to_string(), fs));
+    SYSTEM_MOUNT_COUNT.store(all.len(), std::sync::atomic::Ordering::Release);
+}
+
 /// A [`Vfs`]'s namespace as other threads read it: replaced whole on every
 /// change, so a reader holds one consistent table and directory for as long
 /// as it likes (an `Arc`), and a lookup through it runs outside every lock.

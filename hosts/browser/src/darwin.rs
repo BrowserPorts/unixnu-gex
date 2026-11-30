@@ -160,6 +160,11 @@ fn start(h: &mut Host, path: &str, argv: &[String], envp: &[String]) -> Result<u
     // This Worker's process, which the system's state the global kernel
     // holds (the IPC table first) knows it by.
     gex_kernel::darwin::held::set_me(h.kernel.pid);
+    // The disk nodes' image, installed as the Worker started
+    // ([`install_disk0`]).
+    if let Some(e) = DISK0_FAILED.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        return Err(load(format!("the page's disk0: {e}")));
+    }
     // The system boots, with the page's payload (gexc's GEX_DARWIN_BOOT):
     // the one every Darwin process of the page boots from.
     {
@@ -212,12 +217,6 @@ fn start(h: &mut Host, path: &str, argv: &[String], envp: &[String]) -> Result<u
     // copy of the region is made from once one process has mapped it.
     if unsafe { k_present() } != 0 {
         darwin::shregion::set_region_store(darwin::shregion::RegionStore { find: region_find, get: region_get, put: region_put });
-    }
-    // The disk nodes' image: the page's disk0, which the global kernel
-    // serves every process (gexc's GEX_DARWIN_DISK0), with what its build
-    // reported missing.
-    if let Some((sink, missing)) = disk0() {
-        darwin::disknode::install(sink, missing).map_err(|e| load(format!("the page's disk0: {e}")))?;
     }
     // A spawned child: its task, its switch to its image and its task
     // enabled, as its spawner's call does natively.
@@ -467,6 +466,28 @@ const DISK0_PART: usize = 1 << 20;
 
 /// The page's disk0 and what its build reported missing, if the page gave
 /// one.
+/// Why [`install_disk0`] could not install the page's disk0, for the
+/// process's start to say.
+static DISK0_FAILED: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// The disk nodes' image: the page's disk0, which the global kernel serves
+/// every process (gexc's GEX_DARWIN_DISK0), with what its build reported
+/// missing. Installed as a Darwin Worker starts, once the system's state is
+/// the global kernel's and before anything of the kernel here runs: what
+/// of the system the process takes up from then on (the mount list, its
+/// grafts on the disk0 volumes) is opened from it, the path lookups of its
+/// program's exec before its start ([`start`]) included.
+pub(crate) fn install_disk0() {
+    if gex_kernel::darwin::disknode::installed() {
+        return;
+    }
+    if let Some((sink, missing)) = disk0() {
+        if let Err(e) = gex_kernel::darwin::disknode::install(sink, missing) {
+            *DISK0_FAILED.lock().unwrap_or_else(|e| e.into_inner()) = Some(e);
+        }
+    }
+}
+
 fn disk0() -> Option<(std::sync::Arc<dyn gex_kernel::darwin::apfswrite::Sink>, Vec<String>)> {
     // SAFETY: the global kernel's calls, with this module's memory.
     if unsafe { k_present() } == 0 {

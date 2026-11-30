@@ -173,6 +173,13 @@ pub fn container_made_writable() {
     CONTAINER_RW.store(true, std::sync::atomic::Ordering::Release);
 }
 
+/// Whether a writing mount has updated the container to read-write
+/// ([`container_made_writable`]), which the system's mount list carries in
+/// the page ([`super::mountlist`]).
+pub(crate) fn container_writable() -> bool {
+    CONTAINER_RW.load(std::sync::atomic::Ordering::Acquire)
+}
+
 /// `MNT_ROOTFS`.
 const MNT_ROOTFS: u32 = 0x4000;
 

@@ -11812,6 +11812,9 @@ impl Kernel {
         // process's, with what other processes mounted (XNU has one table).
         self.vfs.refresh();
         if self.darwin {
+            // In the page, what other processes changed of the system's
+            // mount list first, the mounts they made among it.
+            crate::darwin::mountlist::follow();
             self.vfs.take_system_mounts();
         }
         self.vfs.enter_cwd(self.fs_of(me).get_call());

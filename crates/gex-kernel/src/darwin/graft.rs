@@ -526,6 +526,9 @@ impl Kernel {
     /// evaluation of the payload against the manifest, and `apfs_graft`
     /// with its status, whatever it is (a failure is logged first).
     fn darwin_apfs_handle_fsioc_graft(&mut self, volume: u32, file: &Found, gfs: GraftFs) -> Result<(), Errno> {
+        // A graft that preserves its host's mount marks it a system mount:
+        // in the page, the system's mount list held.
+        let _system = super::mountlist::hold();
         let issuser = self.dtask.cred.uid == 0;
         let early = self.darwin_entitled(EARLY_BOOT_MOUNT_ENTITLEMENT);
         let role = super::storage::volume(volume).map_or(0, |v| v.role);
@@ -799,7 +802,19 @@ impl Kernel {
     /// is reported where it is looked up ([`super::kern::unmodelled_files`]);
     /// a failure is reported.
     pub fn darwin_boot_grafts(&mut self) {
+        // The Preboot mount's state changes while the grafts are made: in
+        // the page, the system's mount list held.
+        let _system = super::mountlist::hold();
         if super::kern::boot_state() != super::kern::BootState::Booted || !super::disknode::installed() {
+            return;
+        }
+        // In the page, a process after the system's first takes up the
+        // Preboot mount's files and the grafts the first made of the boot
+        // (super::mountlist), which this boot is: not made again.
+        if !super::graftfs::grafts().is_empty() {
+            // Into this kernel's file system now, as a call's entry takes
+            // them (`take_system_mounts`): this runs at the process's start.
+            self.vfs.take_system_mounts();
             return;
         }
         let Some(mnt) = super::kern::mounts().into_iter().find(|m| super::kern::is_preboot(m)) else { return };

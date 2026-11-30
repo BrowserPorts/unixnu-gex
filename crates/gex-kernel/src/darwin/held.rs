@@ -42,9 +42,6 @@ pub enum Kind {
     /// The console's terminal, keyed by nothing: the process that opened
     /// it.
     Console = 8,
-    /// The mount list ([`super::kern`]), keyed by nothing: the process
-    /// that changed it.
-    Mounts = 10,
     /// A filesystem freeze ([`super::fsfreeze`]), keyed by nothing.
     Freeze = 11,
     /// lo0's inet6 addresses ([`super::inet6`]), keyed by nothing: the
@@ -75,7 +72,6 @@ impl Kind {
             6 => Kind::PtyUnit,
             7 => Kind::BsdPty,
             8 => Kind::Console,
-            10 => Kind::Mounts,
             11 => Kind::Freeze,
             12 => Kind::Lo0Inet6,
             14 => Kind::Shutdown,
@@ -91,8 +87,8 @@ impl Kind {
     /// reaped (a zombie is still found); its ptmx replicas (closed with its
     /// descriptors) and its advisory locks (released) when it exits; a
     /// name, or a change to a system-wide value, never (a POSIX shared
-    /// memory name stays until it is unlinked, a mount until it is
-    /// unmounted, a freeze until it is thawed: none by its maker's end).
+    /// memory name stays until it is unlinked, a freeze until it is
+    /// thawed: none by its maker's end).
     fn ends(self) -> End {
         match self {
             Kind::Process => End::Reap,

@@ -207,6 +207,19 @@ fn put_graft(p: &mut Put, g: &super::graftfs::Graft) {
     }
 }
 
+/// The list's head as [`encode`] puts it.
+struct Head {
+    generation: u64,
+    mntid_gen: u32,
+    container_rw: bool,
+    boot: usize,
+    mounts: usize,
+}
+
+fn head(g: &mut Get) -> Result<Head, Bad> {
+    Ok(Head { generation: g.u64()?, mntid_gen: g.u32()?, container_rw: g.bool()?, boot: g.len()?, mounts: g.len()? })
+}
+
 /// A graft's record as [`put_graft`] put it.
 struct GotGraft {
     host_volume: u32,
@@ -396,8 +409,7 @@ fn get_mount(g: &mut Get) -> Result<Got, Bad> {
 /// time with its files given to this process's file system.
 fn apply(b: &[u8]) -> Result<(), String> {
     let g = &mut Get::new(b);
-    let head = (|| Ok::<_, Bad>((g.u64()?, g.u32()?, g.bool()?, g.len()?, g.len()?)))();
-    let (generation, mntid_gen, container_rw, boot, n) = head.map_err(|e| format!("its head: {e:?}"))?;
+    let Head { generation, mntid_gen, container_rw, boot, mounts: n } = head(g).map_err(|e| format!("its head: {e:?}"))?;
     let mut got = Vec::with_capacity(n);
     for i in 0..n {
         got.push(get_mount(g).map_err(|e| format!("its mount {i}: {e:?}"))?);
@@ -545,9 +557,8 @@ pub(crate) fn serve_peek(req: &[u8], out: &mut [u8]) -> i64 {
         let n = if s.bytes.is_empty() {
             0
         } else {
-            let g = &mut Get::new(&s.bytes);
-            match (|| Ok::<_, Bad>((g.u64()?, g.bool()?, g.len()?, g.len()?)))() {
-                Ok((_, _, _, n)) => n as u64,
+            match head(&mut Get::new(&s.bytes)) {
+                Ok(h) => h.mounts as u64,
                 Err(_) => return -22,
             }
         };
@@ -622,8 +633,11 @@ mod tests {
         // a list.
         assert_eq!(serve_peek(&COUNT_ONLY.to_le_bytes(), &mut out), -22);
         assert!(matches!(system_take(5, "mount".into(), 1024), Taking::Got(_)));
+        // (The head as encode puts it: the generation, mntid_gen, the
+        // container's state, the boot's count, the mounts'.)
         let mut p = Put(Vec::new());
         p.u64(4);
+        p.u32(1);
         p.bool(false);
         p.len(3);
         p.len(5);

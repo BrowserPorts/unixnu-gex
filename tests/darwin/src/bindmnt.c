@@ -7,13 +7,17 @@
 // (bindfs's type, flags and fsid, the lower mount's sizes and counts, the
 // path as given), the lower files through it with the mount's device and
 // its root's id 2 (in stat and in "." and ".." of a listing), pathconf
-// answered by vn_pathconf alone, and nothing written (EROFS).
+// answered by vn_pathconf alone, getattrlist's attributes (bindfs's tag,
+// the mount's fsid, the root's ids 2, no ACL or UUIDs), and nothing written
+// (EROFS).
 //
 // With no argument the program runs as root; "noent" is the program
 // without the entitlement.
 
 #include <dirent.h>
 #include <errno.h>
+#include <stdint.h>
+#include <sys/attr.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <string.h>
@@ -54,6 +58,44 @@ static int dots(const char *dir, const char *name, ino_t *dot, ino_t *dotdot, in
         else if (name && strcmp(e->d_name, name) == 0) *has = 1;
     }
     closedir(d);
+    return 0;
+}
+
+// getattrlist of path (what it cannot answer packed as its default, so
+// the layout is fixed): what it returned, its tag, fsid, device, file and
+// parent ids, and its name.
+struct got {
+    attribute_set_t returned;
+    uint32_t tag;
+    fsid_t fsid;
+    dev_t dev;
+    uint64_t fileid, parentid;
+    char name[64];
+};
+
+static int attrs(const char *path, struct got *g) {
+    struct attrlist al = { .bitmapcount = ATTR_BIT_MAP_COUNT, .commonattr = ATTR_CMN_RETURNED_ATTRS | ATTR_CMN_NAME | ATTR_CMN_DEVID | ATTR_CMN_FSID | ATTR_CMN_OBJTAG | ATTR_CMN_EXTENDED_SECURITY | ATTR_CMN_UUID | ATTR_CMN_FILEID | ATTR_CMN_PARENTID };
+    struct __attribute__((packed)) {
+        uint32_t len;
+        attribute_set_t returned;
+        attrreference_t name;
+        dev_t dev;
+        fsid_t fsid;
+        fsobj_tag_t tag;
+        attrreference_t acl;
+        unsigned char uuid[16];
+        uint64_t fileid, parentid;
+        char rest[512];
+    } b;
+    memset(&b, 0, sizeof b);
+    if (getattrlist(path, &al, &b, sizeof b, FSOPT_PACK_INVAL_ATTRS) != 0) return -1;
+    g->returned = b.returned;
+    g->tag = b.tag;
+    g->fsid = b.fsid;
+    g->dev = b.dev;
+    g->fileid = b.fileid;
+    g->parentid = b.parentid;
+    snprintf(g->name, sizeof g->name, "%s", (char *)&b.name + b.name.attr_dataoffset);
     return 0;
 }
 
@@ -103,6 +145,12 @@ static int mounted(const char *firmware) {
     bad |= check("pathconf's XATTR_SIZE_BITS", pathconf(firmware, _PC_XATTR_SIZE_BITS) == 31);
     bad |= check("pathconf's EXTENDED_SECURITY_NP", pathconf(firmware, _PC_EXTENDED_SECURITY_NP) == 0);
     bad |= check("the lower directory", stat(lower, &st) == 0 && st.st_ino == lst.st_ino && st.st_dev == lst.st_dev);
+    struct got g;
+    // A bindfs vnode's tag is VT_BINDFS (27); the mount keeps no extended
+    // security, so neither an ACL nor a UUID comes back.
+    bad |= check("getattrlist of its root", attrs(firmware, &g) == 0 && g.tag == 27 && g.fsid.val[0] == sf.f_fsid.val[0] && g.fsid.val[1] == 23 && g.dev == sf.f_fsid.val[0] && g.fileid == 2 && g.parentid == 2 && strcmp(g.name, "firmware") == 0);
+    bad |= check("getattrlist's returned attributes", (g.returned.commonattr & (ATTR_CMN_EXTENDED_SECURITY | ATTR_CMN_UUID)) == 0 && (g.returned.commonattr & ATTR_CMN_FILEID) != 0);
+    bad |= check("getattrlist of a directory in it", attrs(sub, &g) == 0 && g.tag == 27 && g.fileid == lsub.st_ino && g.parentid == 2 && strcmp(g.name, "ramdisk") == 0);
     char made[256];
     snprintf(made, sizeof made, "%s/gex-bindmnt-new", firmware);
     bad |= expect("a file made in it", open(made, O_WRONLY | O_CREAT, 0644), EROFS);

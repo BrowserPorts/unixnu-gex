@@ -133,9 +133,8 @@ const OWNER_ATTRS: u32 = al::cmn::OWNERID | al::cmn::GRPID | al::cmn::ACCESSMASK
 /// (the one it was opened on), or the one `path` is on.
 fn vnode(pio: &PathIo<'_>, path: &str, md: &Metadata, name: Option<&str>, want_children: bool, want_owner: bool, on: Option<&'static Mount>) -> Result<Vn, Errno> {
     let mnt: &Mount = on.unwrap_or_else(|| mount_of(path));
-    if matches!(mnt.fs, super::kern::Fs::Bindfs { .. }) {
-        super::note_unimplemented(format!("getattrlist of {path}, a vnode of the bindfs mount on {}: vnode_getattr's attributes through bindfs_getattr (the lower vnode's, its fsid the mount's, the root's ids BIND_ROOT_INO)", mnt.on));
-        return Err(Errno::EOPNOTSUPP);
+    if let Some(lower) = super::kern::bind_lower(mnt, path) {
+        return bind_vnode(pio, mnt, path, &lower, md, name, want_children, want_owner);
     }
     if mnt.fs == super::kern::Fs::Devfs {
         // A listing of the directory devfs is mounted on finds the
@@ -230,6 +229,43 @@ fn vnode(pio: &PathIo<'_>, path: &str, md: &Metadata, name: Option<&str>, want_c
 
 /// `VT_DEVFS`.
 const VT_DEVFS: u32 = 18;
+
+/// `VT_BINDFS`.
+const VT_BINDFS: u32 = 27;
+
+/// A bindfs vnode's attributes: `bindfs_getattr`'s, the lower vnode's
+/// (`lower`, on its own mount) with the mount's fsid, and the root's file
+/// id, link id and parent id, and its children's parent id,
+/// `BIND_ROOT_INO`; its tag `VT_BINDFS`, and its name and paths its own.
+/// The mount keeps no extended security, so `vnode_getattr` asks for no
+/// ACL, owner UUID or group UUID.
+#[allow(clippy::too_many_arguments)]
+fn bind_vnode(pio: &PathIo<'_>, mnt: &Mount, path: &str, lower: &str, md: &Metadata, name: Option<&str>, want_children: bool, want_owner: bool) -> Result<Vn, Errno> {
+    use al::cmn;
+    let mut vn = vnode(pio, lower, md, name, want_children, want_owner, Some(mount_of(lower)))?;
+    let is_root = path == mnt.on;
+    vn.tag = VT_BINDFS;
+    vn.fsid = (mnt.fsid as u32, super::kern::BINDFS_TYPENUM);
+    if is_root {
+        vn.fileid = super::kern::BIND_ROOT_INO;
+    }
+    if is_root || crate::vfs::parent_of(path) == mnt.on {
+        vn.parentid = super::kern::BIND_ROOT_INO;
+    }
+    vn.name = match name {
+        Some(n) => n.to_string(),
+        None if is_root => last(mnt.on).to_string(),
+        None => last(path).to_string(),
+    };
+    vn.path = path.to_string();
+    vn.relpath = match path.strip_prefix(mnt.on) {
+        Some("") | None => "/".to_string(),
+        Some(r) => r.to_string(),
+    };
+    vn.is_mount_point = super::kern::is_mount_point(path);
+    vn.unsupported.common |= cmn::UUID | cmn::GRPUUID | cmn::EXTENDED_SECURITY;
+    Ok(vn)
+}
 
 /// A devfs vnode's attributes (`devfs_getattr`, then `vnode_getattr`'s and
 /// `vattr_get_alt_data`'s defaults): the node's owner, mode and times; 32-bit

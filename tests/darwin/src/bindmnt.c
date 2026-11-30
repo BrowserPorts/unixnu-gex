@@ -8,7 +8,8 @@
 // path as given), the lower files through it with the mount's device and
 // its root's id 2 (in stat and in "." and ".." of a listing), pathconf
 // answered by vn_pathconf alone, getattrlist's attributes (bindfs's tag,
-// the mount's fsid, the root's ids 2, no ACL or UUIDs), and nothing written
+// the mount's fsid, the root's ids 2, no ACL or UUIDs) and its volume's
+// (bindfs's capabilities from the lower volume's), and nothing written
 // (EROFS).
 //
 // With no argument the program runs as root; "noent" is the program
@@ -99,6 +100,29 @@ static int attrs(const char *path, struct got *g) {
     return 0;
 }
 
+// getattrlist of the volume at path: its name, device, type name and
+// capabilities, and whether a UUID came back.
+static int volattrs(const char *path, char *name, char *dev, char *type, vol_capabilities_attr_t *caps, int *uuid) {
+    struct attrlist al = { .bitmapcount = ATTR_BIT_MAP_COUNT, .commonattr = ATTR_CMN_RETURNED_ATTRS, .volattr = ATTR_VOL_INFO | ATTR_VOL_NAME | ATTR_VOL_MOUNTEDDEVICE | ATTR_VOL_CAPABILITIES | ATTR_VOL_UUID | ATTR_VOL_FSTYPENAME };
+    struct __attribute__((packed)) {
+        uint32_t len;
+        attribute_set_t returned;
+        attrreference_t name, dev;
+        vol_capabilities_attr_t caps;
+        unsigned char uuid[16];
+        attrreference_t type;
+        char rest[2048];
+    } b;
+    memset(&b, 0, sizeof b);
+    if (getattrlist(path, &al, &b, sizeof b, FSOPT_PACK_INVAL_ATTRS) != 0) return -1;
+    snprintf(name, 64, "%s", (char *)&b.name + b.name.attr_dataoffset);
+    snprintf(dev, 64, "%s", (char *)&b.dev + b.dev.attr_dataoffset);
+    snprintf(type, 64, "%s", (char *)&b.type + b.type.attr_dataoffset);
+    *caps = b.caps;
+    *uuid = (b.returned.volattr & ATTR_VOL_UUID) != 0;
+    return 0;
+}
+
 static int mounted(const char *firmware) {
     const char *lower = "/usr/standalone/update";
     char sub[256], lowsub[256], file[256], lowfile[256];
@@ -151,6 +175,16 @@ static int mounted(const char *firmware) {
     bad |= check("getattrlist of its root", attrs(firmware, &g) == 0 && g.tag == 27 && g.fsid.val[0] == sf.f_fsid.val[0] && g.fsid.val[1] == 23 && g.dev == sf.f_fsid.val[0] && g.fileid == 2 && g.parentid == 2 && strcmp(g.name, "firmware") == 0);
     bad |= check("getattrlist's returned attributes", (g.returned.commonattr & (ATTR_CMN_EXTENDED_SECURITY | ATTR_CMN_UUID)) == 0 && (g.returned.commonattr & ATTR_CMN_FILEID) != 0);
     bad |= check("getattrlist of a directory in it", attrs(sub, &g) == 0 && g.tag == 27 && g.fileid == lsub.st_ino && g.parentid == 2 && strcmp(g.name, "ramdisk") == 0);
+    // Its volume: named for the covered directory, the path as given, no
+    // UUID; no persistent ids or path from an id, hidden files, and of the
+    // interfaces only what getattrlist itself adds.
+    char vname[64], vdev[64], vtype[64];
+    vol_capabilities_attr_t caps;
+    int uuid;
+    bad |= check("getattrlist of its volume", volattrs(firmware, vname, vdev, vtype, &caps, &uuid) == 0 && strcmp(vname, "firmware") == 0 && strcmp(vdev, lower) == 0 && strcmp(vtype, "bindfs") == 0 && !uuid);
+    vol_capabilities_set_t *c = &caps.capabilities, *v = &caps.valid;
+    bad |= check("its volume's format", ((*c)[VOL_CAPABILITIES_FORMAT] & (VOL_CAP_FMT_PERSISTENTOBJECTIDS | VOL_CAP_FMT_PATH_FROM_ID)) == 0 && ((*c)[VOL_CAPABILITIES_FORMAT] & VOL_CAP_FMT_HIDDEN_FILES) && ((*v)[VOL_CAPABILITIES_FORMAT] & VOL_CAP_FMT_HIDDEN_FILES));
+    bad |= check("its volume's interfaces", (*c)[VOL_CAPABILITIES_INTERFACES] == (VOL_CAP_INT_ATTRLIST | VOL_CAP_INT_USERACCESS) && ((*v)[VOL_CAPABILITIES_INTERFACES] & (VOL_CAP_INT_SEARCHFS | VOL_CAP_INT_FLOCK)) == 0);
     char made[256];
     snprintf(made, sizeof made, "%s/gex-bindmnt-new", firmware);
     bad |= expect("a file made in it", open(made, O_WRONLY | O_CREAT, 0644), EROFS);

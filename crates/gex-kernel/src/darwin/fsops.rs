@@ -413,6 +413,10 @@ impl Kernel {
         match mnt.fs {
             // devfs_mount: an update does nothing.
             super::kern::Fs::Devfs => return Ok(()),
+            // bindfs_mount: "Update is a no-op", refused (ENOTSUP); bindfs's
+            // vfsconf entry has no VFC_VFSLOCALARGS, so no device path is
+            // read before it.
+            super::kern::Fs::Bindfs { .. } => return Err(Errno::EOPNOTSUPP),
             super::kern::Fs::Apfs => {}
         }
         let devpath = m.read_u64(data)?;
@@ -724,29 +728,41 @@ impl Kernel {
         Ok(0)
     }
 
-    /// `mount_common` of a bindfs mount on `at`, from its vfsconf entry on:
-    /// bindfs's (the kernel's static table: `vfc_typenum` 23, `vfc_flags`
-    /// `MNT_DONTBROWSE | MNT_RDONLY`, `vfc_vfsflags` VFC_VFS64BITREADY, so
-    /// no device path in its arguments and `MNT_MULTILABEL` allowed);
+    /// `mount_common` of a bindfs mount on `at`, from its vfsconf entry on
+    /// (bindfs's in the kernel's static table: `vfc_typenum` 23, `vfc_flags`
+    /// `MNT_DONTBROWSE | MNT_RDONLY`, `vfc_vfsflags` VFC_VFS64BITREADY, so no
+    /// device path in its arguments and `MNT_MULTILABEL` allowed):
     /// - the new mount's flags: the vfsconf flags within `MNT_VISFLAGMASK`,
     ///   `MNT_RDONLY` as asked, the settable flags cleared, `MNT_NOSUID`
     ///   (SECURE_KERNEL without CONFIG_MNT_SUID), those asked, and
     ///   `MNT_MULTILABEL` asked;
     /// - VFS_MOUNT, `bindfs_mount` (bind_vfsops.c): the task entitled to
     ///   com.apple.private.bindfs-allow (EPERM); its argument, the path of
-    ///   the directory to bind, copied in (MAXPATHLEN - 1); the directory
-    ///   looked up (`vnode_lookup`, FOLLOW); the mount's flags those
-    ///   without `MNT_IGNORE_OWNERSHIP | MNT_LOCAL`, the lower mount's
-    ///   `MNT_LOCAL | MNT_QUARANTINE | MNT_IGNORE_OWNERSHIP | MNT_NOEXEC`,
-    ///   and `MNT_DONTBROWSE | MNT_MULTILABEL | MNT_NOSUID | MNT_RDONLY`
-    ///   forced; `vfs_getnewfsid` (whose `mntid_gen`, bumped even when the
-    ///   mount then fails, no other modelled mount takes from: APFS's fsid
-    ///   is its device), `f_mntfromname` the path, the counts the lower
-    ///   mount's;
+    ///   what it binds, copied in (MAXPATHLEN - 1: ENAMETOOLONG) and looked
+    ///   up (`vnode_lookup`, following links, from the caller's directory);
+    ///   the mount's flags those without `MNT_IGNORE_OWNERSHIP | MNT_LOCAL`,
+    ///   the lower mount's `MNT_LOCAL | MNT_QUARANTINE |
+    ///   MNT_IGNORE_OWNERSHIP | MNT_NOEXEC`, and `MNT_DONTBROWSE |
+    ///   MNT_MULTILABEL | MNT_NOSUID | MNT_RDONLY` forced; `vfs_getnewfsid`;
+    ///   `f_mntfromname` the path as given; `f_bsize`, `f_iosize` and the
+    ///   counts the lower mount's `vfs_getattr` gives now (every one
+    ///   supported: APFS's, devfs's, bindfs's); `mount_label_associate`,
+    ///   which neither policy acts on (Sandbox's, slot 92 of its ops at
+    ///   0xfffffff006f8b9b8, is a `ret` at 0xfffffff0069f70a8; AMFI's init
+    ///   fills no slot 92);
     /// - `mac_mount_check_mount_late`: Sandbox's looks at writable and
     ///   removable mounts only, and a bindfs mount is neither;
-    /// - `MNT_MULTILABEL`, which `bindfs_mount` always sets: VFS_ROOT and
-    ///   `vnode_label` of the root, which is not modelled.
+    /// - `MNT_MULTILABEL`, which `bindfs_mount` always sets: VFS_ROOT (the
+    ///   root vnode it made) and `vnode_label` of it, which returns at once:
+    ///   this kernel has no CONFIG_MACF_LAZY_VNODE_LABELS (its
+    ///   `mac_label_vnodes`, 0xfffffff007943294, is in `__DATA,__common`,
+    ///   zero, and `security.mac.labelvnodes` is read-only) and the call
+    ///   asks no VNODE_LABEL_CREATE;
+    /// - the covered directory's `v_mountedhere`, `mount_generation`,
+    ///   `checkdirs` (every path through the mount point reaches its root
+    ///   here), `bindfs_vfs_start` (nothing), `mount_list_add`; the
+    ///   capabilities it reports set no MNTK flag gex keeps;
+    ///   `IOBSDMountChange` is a `ret` in this kernel.
     fn darwin_bindfs_mount(&mut self, m: &mut GuestMem<'_>, at: &str, data: u64, flags: u64) -> Result<u64, Errno> {
         const MAXPATHLEN: usize = 1024;
         const BINDFS_ENTITLEMENT: &str = "com.apple.private.bindfs-allow";
@@ -777,16 +793,55 @@ impl Kernel {
             return Err(Errno::EPERM);
         }
         let raw = m.read_cstr(data, MAXPATHLEN - 1)?;
-        let from = String::from_utf8_lossy(&raw).into_owned();
+        let given = String::from_utf8_lossy(&raw).into_owned();
         self.darwin_sb_namei(m, super::bsd::AT_FDCWD as u64, data, true, false)?;
-        let lower = self.path_io().at_path_str(dirfd(super::bsd::AT_FDCWD as u64) as i32, &from)?;
+        let lower = self.path_io().at_path_str(dirfd(super::bsd::AT_FDCWD as u64) as i32, &given)?;
         self.vfs.metadata(&lower)?;
         let lower = self.vfs.canonical(&lower);
-        let lowerflags = super::kern::mount_of(&lower).flags() & (MNT_LOCAL | MNT_QUARANTINE | MNT_IGNORE_OWNERSHIP | MNT_NOEXEC);
+        let lower_mnt = super::kern::mount_of(&lower);
+        let lowerflags = lower_mnt.flags() & (MNT_LOCAL | MNT_QUARANTINE | MNT_IGNORE_OWNERSHIP | MNT_NOEXEC);
         let mnt_flag = (mnt_flag & !(MNT_IGNORE_OWNERSHIP | MNT_LOCAL)) | lowerflags | MNT_DONTBROWSE | MNT_MULTILABEL | MNT_NOSUID | MNT_RDONLY;
-        // mount_common, MNT_MULTILABEL.
-        self.darwin_unimplemented(format!("a bindfs mount of {lower} on {at} (flags {mnt_flag:#x}): the label of its root (VFS_ROOT, vnode_label), which bindfs_mount's MNT_MULTILABEL asks for"));
-        Err(Errno::EIO)
+        // The files it shows: the lower directory's, as the file system
+        // binds them.
+        let files = match self.vfs.bound_subtree(&lower) {
+            Ok(Some(fs)) => fs,
+            Ok(None) => {
+                self.darwin_unimplemented(format!("a bindfs mount of {lower} on {at}: the files of what it binds (its file system gives no bound tree of it)"));
+                return Err(Errno::EIO);
+            }
+            Err(e) => return Err(e),
+        };
+        let (fsid0, _) = super::kern::getnewfsid(super::kern::BINDFS_TYPENUM);
+        let (bsize, iosize, counts) = super::kern::getattr_counts(lower_mnt);
+        let mnt = super::kern::Mount::new(
+            Box::leak(at.to_string().into_boxed_str()),
+            super::kern::From::Bind { from: Box::leak(given.into_boxed_str()), lower: Box::leak(lower.into_boxed_str()) },
+            u64::from(fsid0),
+            mnt_flag,
+            super::kern::Fs::Bindfs { bsize, iosize },
+            None,
+            self.dtask.cred.uid,
+            None,
+        );
+        mnt.state().stat = Some(counts);
+        let mnt = super::kern::mount_list_add(mnt);
+        self.vfs.system_mount(mnt.on, files);
+        Ok(0)
+    }
+
+    /// The system's mounts this process's file system does not hold yet:
+    /// those other processes made of volumes and grafts
+    /// ([`crate::vfs::Vfs::take_system_mounts`]), then the bindfs mounts
+    /// they made, each the directory it binds as this file system binds it.
+    pub(crate) fn darwin_take_system_mounts(&mut self) {
+        self.vfs.take_system_mounts();
+        for (on, lower) in super::kern::binds_to_give() {
+            match self.vfs.bound_subtree(lower) {
+                Ok(Some(fs)) => self.vfs.system_mount(on, fs),
+                Ok(None) => super::note_unimplemented(format!("the files of the bindfs mount of {lower} on {on}, which another process of the page made: its file system gives no bound tree of it")),
+                Err(e) => super::note_unimplemented(format!("the files of the bindfs mount of {lower} on {on}, which another process of the page made: {lower}: {e:?}")),
+            }
+        }
     }
 
     /// mount_common's failure after the device's open: VNOP_CLOSE of the
@@ -1313,6 +1368,13 @@ impl Kernel {
     /// them (which [`Self::darwin_readdir_done`] moves to once they are
     /// copied out), and whether the end was reached, come back.
     fn darwin_readdir(file: &crate::file::OpenFile, room: usize, mut put: impl FnMut(&crate::vfs::DirEntry)) -> Result<(usize, usize, bool), Errno> {
+        // bindfs_readdir, for its mount's root and the directories in it:
+        // the lower directory read into 3/8 of the room (`3 * MIN(resid,
+        // 87371) / 8`), its "." of the root and ".." of either made
+        // BIND_ROOT_INO.
+        let mnt = super::kern::mount_of_file(file);
+        let bind = matches!(mnt.fs, super::kern::Fs::Bindfs { .. }).then(|| file.path == mnt.on).filter(|&root| root || crate::vfs::parent_of(&file.path) == mnt.on);
+        let room = if bind.is_some() { 3 * room.min(87371) / 8 } else { room };
         let loff = file.dir_cursor();
         let mut used = 0;
         let mut at = loff;
@@ -1325,7 +1387,10 @@ impl Kernel {
                 break false;
             }
             used += dl;
-            put(&e);
+            match bind {
+                Some(root) if (root && e.name == ".") || e.name == ".." => put(&crate::vfs::DirEntry { ino: super::kern::BIND_ROOT_INO, ..e }),
+                _ => put(&e),
+            }
             at += 1;
         };
         // A buffer too small for the next entry (VNOP_READDIR's EINVAL).

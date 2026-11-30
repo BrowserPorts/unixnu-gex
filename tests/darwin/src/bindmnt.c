@@ -1,13 +1,18 @@
-// mount(2) of bindfs, as far as it goes before the label of its root: the
-// covered path a directory (ENOTDIR); the platform profile's file-mount,
-// which lets a bindfs mount cover only a few directories, firmware's among
-// them (EPERM elsewhere); bindfs_mount's entitlement (EPERM), its argument
-// copied in (MAXPATHLEN - 1 bytes with its NUL: ENAMETOOLONG), and the
-// directory it binds looked up (ENOENT).
+// mount(2) of bindfs: the covered path a directory (ENOTDIR); the platform
+// profile's file-mount, which lets a bindfs mount cover only a few
+// directories, firmware's among them (EPERM elsewhere); bindfs_mount's
+// entitlement (EPERM), its argument copied in (MAXPATHLEN - 1 bytes with its
+// NUL: ENAMETOOLONG), and the directory it binds looked up (ENOENT). Then a
+// mount of /usr/standalone/update on /usr/standalone/firmware: its statfs
+// (bindfs's type, flags and fsid, the lower mount's sizes and counts, the
+// path as given), the lower files through it with the mount's device and
+// its root's id 2 (in stat and in "." and ".." of a listing), pathconf
+// answered by vn_pathconf alone, and nothing written (EROFS).
 //
 // With no argument the program runs as root; "noent" is the program
 // without the entitlement.
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -25,6 +30,85 @@ static int expect(const char *step, int r, int want) {
         return 1;
     }
     return 0;
+}
+
+static int check(const char *step, int ok) {
+    if (!ok) {
+        printf("bindmnt %s: %s\n", what, step);
+        fflush(stdout);
+    }
+    return !ok;
+}
+
+// The inode numbers of "." and ".." in a listing of dir, and whether it
+// lists name.
+static int dots(const char *dir, const char *name, ino_t *dot, ino_t *dotdot, int *has) {
+    DIR *d = opendir(dir);
+    if (!d) return -1;
+    *dot = *dotdot = 0;
+    *has = 0;
+    struct dirent *e;
+    while ((e = readdir(d))) {
+        if (strcmp(e->d_name, ".") == 0) *dot = e->d_ino;
+        else if (strcmp(e->d_name, "..") == 0) *dotdot = e->d_ino;
+        else if (name && strcmp(e->d_name, name) == 0) *has = 1;
+    }
+    closedir(d);
+    return 0;
+}
+
+static int mounted(const char *firmware) {
+    const char *lower = "/usr/standalone/update";
+    char sub[256], lowsub[256], file[256], lowfile[256];
+    snprintf(sub, sizeof sub, "%s/ramdisk", firmware);
+    snprintf(lowsub, sizeof lowsub, "%s/ramdisk", lower);
+    snprintf(file, sizeof file, "%s/vinyl_02_Mav16.Release.bbfw", firmware);
+    snprintf(lowfile, sizeof lowfile, "%s/vinyl_02_Mav16.Release.bbfw", lower);
+    struct statfs low, sf;
+    struct stat lst, lsub, lfile, st;
+    if (statfs(lower, &low) || stat(lower, &lst) || stat(lowsub, &lsub) || stat(lowfile, &lfile)) {
+        printf("bindmnt %s: the lower files: errno %d\n", what, errno);
+        return 1;
+    }
+    if (mount("bindfs", firmware, 0, (void *)lower) != 0) {
+        printf("bindmnt %s: mount: errno %d\n", what, errno);
+        return 1;
+    }
+    int bad = 0;
+    if (statfs(firmware, &sf)) {
+        printf("bindmnt %s: statfs: errno %d\n", what, errno);
+        return 1;
+    }
+    unsigned want = MNT_RDONLY | MNT_NOSUID | MNT_DONTBROWSE | MNT_MULTILABEL | (low.f_flags & (MNT_LOCAL | MNT_QUARANTINE | MNT_IGNORE_OWNERSHIP | MNT_NOEXEC));
+    bad |= check("its type", strcmp(sf.f_fstypename, "bindfs") == 0 && sf.f_type == 23 && sf.f_fsid.val[1] == 23);
+    bad |= check("its names", strcmp(sf.f_mntonname, firmware) == 0 && strcmp(sf.f_mntfromname, lower) == 0);
+    bad |= check("its flags", sf.f_flags == want);
+    bad |= check("its fsid's major", ((unsigned)sf.f_fsid.val[0] >> 24) == 24 + 23);
+    bad |= check("its sizes", sf.f_bsize == low.f_bsize && sf.f_iosize == low.f_iosize && sf.f_blocks == low.f_blocks);
+    bad |= check("its owner", sf.f_owner == 0);
+    bad |= check("its root", stat(firmware, &st) == 0 && st.st_ino == 2 && st.st_dev == sf.f_fsid.val[0] && st.st_mode == lst.st_mode);
+    bad |= check("a directory in it", stat(sub, &st) == 0 && st.st_ino == lsub.st_ino && st.st_dev == sf.f_fsid.val[0] && st.st_mode == lsub.st_mode && st.st_uid == lsub.st_uid);
+    bad |= check("a file in it", stat(file, &st) == 0 && st.st_ino == lfile.st_ino && st.st_size == lfile.st_size && st.st_dev == sf.f_fsid.val[0]);
+    char a[64], b[64];
+    int fa = open(file, O_RDONLY), fb = open(lowfile, O_RDONLY);
+    bad |= check("its data", fa >= 0 && fb >= 0 && read(fa, a, sizeof a) == sizeof a && read(fb, b, sizeof b) == sizeof b && memcmp(a, b, sizeof a) == 0);
+    if (fa >= 0) close(fa);
+    if (fb >= 0) close(fb);
+    ino_t dot, dotdot;
+    int has;
+    bad |= check("its root's listing", dots(firmware, "ramdisk", &dot, &dotdot, &has) == 0 && dot == 2 && dotdot == 2 && has);
+    bad |= check("a listing of a directory in it", dots(sub, NULL, &dot, &dotdot, &has) == 0 && dot == lsub.st_ino && dotdot == 2);
+    errno = 0;
+    bad |= check("pathconf's NAME_MAX", pathconf(firmware, _PC_NAME_MAX) == -1 && errno == EINVAL);
+    bad |= check("pathconf's XATTR_SIZE_BITS", pathconf(firmware, _PC_XATTR_SIZE_BITS) == 31);
+    bad |= check("pathconf's EXTENDED_SECURITY_NP", pathconf(firmware, _PC_EXTENDED_SECURITY_NP) == 0);
+    bad |= check("the lower directory", stat(lower, &st) == 0 && st.st_ino == lst.st_ino && st.st_dev == lst.st_dev);
+    char made[256];
+    snprintf(made, sizeof made, "%s/gex-bindmnt-new", firmware);
+    bad |= expect("a file made in it", open(made, O_WRONLY | O_CREAT, 0644), EROFS);
+    bad |= expect("a file unlinked in it", unlink(file), EROFS);
+    bad |= expect("a file of it opened to write", open(file, O_WRONLY), EROFS);
+    return bad;
 }
 
 int main(int argc, char **argv) {
@@ -50,6 +134,7 @@ int main(int argc, char **argv) {
         bad |= expect("a directory the profile does not let it cover", mount("bindfs", dir, 0, (void *)"/usr"), EPERM);
         bad |= expect("a path of 1099 bytes", mount("bindfs", firmware, 0, longpath), ENAMETOOLONG);
         bad |= expect("no such directory", mount("bindfs", firmware, 0, (void *)"/private/var/tmp/gex-bindmnt-none"), ENOENT);
+        if (!bad) bad |= mounted(firmware);
     }
     if (bad) return 1;
     printf("bindmnt %s ok\n", what);

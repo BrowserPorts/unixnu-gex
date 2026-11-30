@@ -241,6 +241,9 @@ pub enum From {
     Snapshot(u32),
     /// The container's volume at this slot.
     Volume(u32),
+    /// A bindfs mount: the path its argument named, as given
+    /// (`f_mntfromname`), and the directory it binds (canonical).
+    Bind { from: &'static str, lower: &'static str },
 }
 
 /// The filesystem a mount is of.
@@ -248,7 +251,13 @@ pub enum From {
 pub enum Fs {
     Apfs,
     Devfs,
+    /// bindfs, with the `f_bsize` and `f_iosize` its mount copied from the
+    /// lower mount's (its counts are in [`MountState::stat`]).
+    Bindfs { bsize: u32, iosize: u32 },
 }
+
+/// bindfs's `vfc_typenum` (its vfsconf entry in the kernel's static table).
+pub const BINDFS_TYPENUM: u32 = 23;
 
 /// `MNT_RDONLY`, `MNT_NOSUID`, `MNT_LOCAL`, `MNT_ROOTFS`, `MNT_DOVOLFS`,
 /// `MNT_DONTBROWSE`, `MNT_JOURNALED`, `MNT_MULTILABEL`, `MNT_NOATIME`,
@@ -329,6 +338,56 @@ const _: () = assert!(!super::storage::BOOT_UUID_MATCHES, "the root's virtual sn
 
 /// `FT_DEVFS`, devfs's `vfc_typenum`.
 pub const DEVFS_TYPENUM: u32 = 19;
+
+/// The bindfs mounts another process of the page made, whose files this
+/// process's file system has yet to bind: each one's mount point and the
+/// directory it binds.
+static BINDS_TO_GIVE: std::sync::Mutex<Vec<(&'static str, &'static str)>> = std::sync::Mutex::new(Vec::new());
+
+/// A bindfs mount on `on` of `lower`, which another process made, for this
+/// process's file system to bind.
+pub(crate) fn bind_to_give(on: &'static str, lower: &'static str) {
+    BINDS_TO_GIVE.lock().unwrap_or_else(|e| e.into_inner()).push((on, lower));
+}
+
+/// The bindfs mounts this process's file system has yet to bind, taken.
+pub(crate) fn binds_to_give() -> Vec<(&'static str, &'static str)> {
+    std::mem::take(&mut *BINDS_TO_GIVE.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+/// `mntid_gen`, the last minor `vfs_getnewfsid` gave: the root's, the only
+/// one before the first program ([`ROOT_FSID`]; devfs's fsid is a hash,
+/// and the Preboot volume's mount its device's number).
+static MNTID_GEN: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(ROOT_FSID as u16);
+
+/// `mntid_gen` as the system's mount list has it ([`super::mountlist`]).
+pub(crate) fn mntid_gen() -> u16 {
+    MNTID_GEN.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// Take up the system's `mntid_gen`.
+pub(crate) fn set_mntid_gen(g: u16) {
+    MNTID_GEN.store(g, std::sync::atomic::Ordering::Release);
+}
+
+/// `vfs_getnewfsid` for a mount of type number `typenum`: `f_fsid.val[0]`
+/// `makedev(nblkdev + typenum, ++mntid_gen)` (skipping 0), past every minor
+/// whose fsid a mount on the list has (`vfs_getvfs_locked`: both words),
+/// and `val[1]` the type number.
+pub fn getnewfsid(typenum: u32) -> (u32, u32) {
+    super::mountlist::assert_held("vfs_getnewfsid");
+    let next = |g: u16| match g.wrapping_add(1) {
+        0 => 1,
+        n => n,
+    };
+    let mut g = next(mntid_gen());
+    let val0 = |g: u16| (NBLKDEV + typenum) << 24 | u32::from(g);
+    while mounts().iter().any(|m| m.fsid as u32 == val0(g) && fs_typenum(m) == typenum) {
+        g = next(g);
+    }
+    set_mntid_gen(g);
+    (val0(g), typenum)
+}
 
 /// devfs's `f_fsid.val[0]` (and its nodes' `st_dev`):
 /// `VM_KERNEL_ADDRHASH` of the mount's `devfsmount`, a salted hash of a
@@ -663,6 +722,8 @@ pub fn mount_from(mnt: &Mount) -> String {
         From::Devfs => "devfs".to_string(),
         From::Volume(i) => format!("/dev/{}", super::storage::volume_bsd_name(i)),
         From::Snapshot(i) => format!("{}@/dev/{}", super::storage::ROOT_SNAPSHOT, super::storage::volume_bsd_name(i)),
+        // bindfs_mount: the path as its argument gave it.
+        From::Bind { from, .. } => from.to_string(),
     }
 }
 
@@ -709,6 +770,10 @@ pub fn unmodelled_files_at(path: &str, at_root: bool) -> Option<String> {
 
 /// [`unmodelled_files_at`] of a vnode on mount `mnt` (an open file's).
 pub fn unmodelled_files_on(mnt: &Mount, path: &str, at_root: bool) -> Option<String> {
+    // A bindfs mount's files are the directory's it binds.
+    if let Some(lower) = bind_lower(mnt, path) {
+        return unmodelled_files_at(&lower, at_root);
+    }
     let below = path != mnt.on;
     if !below && !at_root {
         return None;
@@ -721,8 +786,31 @@ pub fn unmodelled_files_on(mnt: &Mount, path: &str, at_root: bool) -> Option<Str
 pub fn mount_volume(mnt: &Mount) -> Option<u32> {
     match mnt.from {
         From::Snapshot(i) | From::Volume(i) => Some(i),
-        From::Devfs => None,
+        From::Devfs | From::Bind { .. } => None,
     }
+}
+
+/// `BIND_ROOT_INO`: the file id bindfs gives its root (and its root's
+/// parent).
+pub const BIND_ROOT_INO: u64 = 2;
+
+/// bindfs_getattr's change to the lower vnode's `st_ino` for the vnode at
+/// canonical `path` on mount `mnt`: its root's is [`BIND_ROOT_INO`].
+pub fn bind_stat_fixup(st: &mut crate::fs::Stat, mnt: &Mount, path: &str) {
+    if matches!(mnt.fs, Fs::Bindfs { .. }) && path == mnt.on {
+        st.ino = BIND_ROOT_INO;
+    }
+}
+
+/// The path a bindfs vnode at canonical `path` on mount `mnt` mirrors (its
+/// lower vnode's), or none for a mount that is not bindfs's.
+pub fn bind_lower(mnt: &Mount, path: &str) -> Option<String> {
+    let From::Bind { lower, .. } = mnt.from else { return None };
+    let rest = path.strip_prefix(mnt.on.trim_end_matches('/')).unwrap_or("");
+    Some(match (lower.trim_end_matches('/'), rest) {
+        ("", "") => "/".to_string(),
+        (l, r) => format!("{l}{r}"),
+    })
 }
 
 /// A mount's `vfsstatfs` counts and type: `f_bsize`, `f_iosize`,
@@ -745,6 +833,16 @@ pub fn fs_name(mnt: &Mount) -> &'static [u8] {
     match mnt.fs {
         Fs::Apfs => b"apfs",
         Fs::Devfs => b"devfs",
+        Fs::Bindfs { .. } => b"bindfs",
+    }
+}
+
+/// A mount's filesystem's `vfc_typenum` (`f_fsid.val[1]`, `f_type`).
+pub fn fs_typenum(mnt: &Mount) -> u32 {
+    match mnt.fs {
+        Fs::Apfs => vfsstat::APFS_TYPENUM,
+        Fs::Devfs => DEVFS_TYPENUM,
+        Fs::Bindfs { .. } => BINDFS_TYPENUM,
     }
 }
 
@@ -785,7 +883,21 @@ fn counts(mnt: &Mount) -> Counts {
             typenum: DEVFS_TYPENUM,
             name: fs_name(mnt),
         },
+        // bindfs_vfs_getattr: what its mount copied from the lower mount's
+        // getattr into mnt_vfsstat, which nothing changes after.
+        Fs::Bindfs { bsize, iosize } => {
+            let [blocks, bfree, bavail, files, ffree] = mnt.state().stat.expect("a bindfs mount's counts are its mount's");
+            Counts { bsize, iosize, blocks, bfree, bavail, files, ffree, typenum: BINDFS_TYPENUM, name: fs_name(mnt) }
+        }
     }
+}
+
+/// `vfs_getattr` of mount `mnt`'s counts as its filesystem gives them now
+/// (bindfs_mount's of the lower mount): `f_bsize`, `f_iosize`, `f_blocks`,
+/// `f_bfree`, `f_bavail`, `f_files`, `f_ffree`.
+pub fn getattr_counts(mnt: &Mount) -> (u32, u32, [u64; 5]) {
+    let c = counts(mnt);
+    (c.bsize, c.iosize, [c.blocks, c.bfree, c.bavail, c.files, c.ffree])
 }
 
 /// An APFS volume's counts, as `apfs_vfsop_getattr` gives them: blocks of
@@ -3048,6 +3160,20 @@ pub(crate) fn initproc_spawned() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A bindfs vnode mirrors the lower directory's file at the same place
+    /// below it; a mount of another filesystem mirrors none.
+    #[test]
+    fn a_bindfs_vnode_mirrors_the_lower_file() {
+        let m = Mount::new("/usr/standalone/firmware", From::Bind { from: "/usr/standalone/update", lower: "/usr/standalone/update" }, 0x2f00_0002, 0, Fs::Bindfs { bsize: 4096, iosize: 4096 }, None, 0, None);
+        assert_eq!(bind_lower(&m, "/usr/standalone/firmware").as_deref(), Some("/usr/standalone/update"));
+        assert_eq!(bind_lower(&m, "/usr/standalone/firmware/ramdisk/x").as_deref(), Some("/usr/standalone/update/ramdisk/x"));
+        let root = Mount::new("/x", From::Bind { from: "/", lower: "/" }, 0, 0, Fs::Bindfs { bsize: 4096, iosize: 4096 }, None, 0, None);
+        assert_eq!(bind_lower(&root, "/x").as_deref(), Some("/"));
+        assert_eq!(bind_lower(&root, "/x/usr").as_deref(), Some("/usr"));
+        let d = Mount::new("/dev", From::Devfs, 0, 0, Fs::Devfs, None, 0, None);
+        assert_eq!(bind_lower(&d, "/dev/null"), None);
+    }
 
     /// csops finds a process as `proc_find` does: not while its fork makes
     /// it, then (with what that made of it) until it has exited; ESRCH

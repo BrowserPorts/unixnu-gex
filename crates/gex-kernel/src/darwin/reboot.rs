@@ -574,7 +574,8 @@ impl Kernel {
         }
     }
 
-    /// `VFS_SYNC(mp, waitfor, ctx)`: devfs's `devfs_sync` does nothing;
+    /// `VFS_SYNC(mp, waitfor, ctx)`: devfs's `devfs_sync` and bindfs's
+    /// `bindfs_sync` do nothing;
     /// APFS's (apfs_vfsop_sync, K 0x66c9d80) returns at once for a volume
     /// mounted read-only (`+0x354`) and, after its log, for a mount being
     /// updated (`MNT_UPDATE`); else its vnode pass pushes each regular
@@ -651,7 +652,9 @@ impl Kernel {
     /// no `VFS_SYNC` for a forced unmount; `vflush` with `FORCECLOSE`
     /// ([`super::pagecache::vflush`]); `VFS_UNMOUNT` (APFS's, of a volume
     /// whose files are the host's, writes nothing here; devfs's
-    /// `devfs_unmount` flushes its vnodes again and clears `MNT_LOCAL`);
+    /// `devfs_unmount` flushes its vnodes again and clears `MNT_LOCAL`, as
+    /// bindfs's `bindfs_unmount` does, past its check of the caller,
+    /// entitled or root, which the shutdown's is: reboot(2) is root's);
     /// `mount_list_remove`, `MNT_LDEAD`; then `NOTE_WRITE` to the
     /// directory that holds its mount point. (`IOBSDMountChange` keeps a
     /// kernel core file, which a RELEASE kernel has none of; the
@@ -677,7 +680,7 @@ impl Kernel {
             mnt.on
         ));
         super::pagecache::charge(super::pagecache::vflush(mnt));
-        if mnt.fs == kern::Fs::Devfs {
+        if matches!(mnt.fs, kern::Fs::Devfs | kern::Fs::Bindfs { .. }) {
             mnt.state().flags &= !kern::MNT_LOCAL;
         }
         // A writable mount of a volume the kernel's container in the disk0

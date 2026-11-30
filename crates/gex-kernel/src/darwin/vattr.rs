@@ -372,6 +372,10 @@ pub fn of_on(ns: &Namespace, mnt: &super::kern::Mount, path: &str, md: &Metadata
     if mnt.fs == super::kern::Fs::Devfs {
         return devfs(path, md);
     }
+    // bindfs_getattr: the lower vnode's.
+    if let Some(lower) = super::kern::bind_lower(mnt, path) {
+        return of(ns, &lower, md, handle);
+    }
     let Some(vol) = mnt.vol else {
         if super::kern::is_disk0_served(mnt) {
             // Each of its inodes' own (super::graftfs::GraftFs::owned_of),

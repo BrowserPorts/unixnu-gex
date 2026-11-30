@@ -428,7 +428,7 @@ impl Kernel {
     pub(crate) fn darwin_file_id(&self, path: &str) -> Result<(u64, u64), Errno> {
         let md = self.vfs.metadata(path)?;
         let mnt = super::kern::mount_of(&self.vfs.canonical(&self.vfs.absolute(path)));
-        let fsid = u64::from(mnt.fsid as u32) | u64::from(super::kern::vfsstat::APFS_TYPENUM) << 32;
+        let fsid = u64::from(mnt.fsid as u32) | u64::from(super::kern::fs_typenum(mnt)) << 32;
         Ok((fsid, md.ino))
     }
 

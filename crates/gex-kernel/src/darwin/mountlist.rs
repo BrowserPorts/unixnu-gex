@@ -150,7 +150,8 @@ pub(crate) fn system_count() -> Option<usize> {
     (u64::from_le_bytes(*v) != 0).then_some(n as usize)
 }
 
-/// The list as this process holds it: the list's generation, whether a
+/// The list as this process holds it: the list's generation, the last
+/// fsid minor `vfs_getnewfsid` gave (`mntid_gen`), whether a
 /// writing mount made the container read-write, how many of the mounts are
 /// the boot's, each mount and its state, then the grafts on the mounts'
 /// volumes (APFS's, which `apfs_graft` keeps on its host volume) and each
@@ -159,6 +160,7 @@ fn encode() -> Vec<u8> {
     let l = super::kern::every_mount_here();
     let mut p = Put(Vec::new());
     p.u64(super::kern::mount_generation());
+    p.u32(u32::from(super::kern::mntid_gen()));
     p.bool(super::apfsmount::container_writable());
     p.len(super::kern::boot_mount_count());
     p.len(l.len());
@@ -289,12 +291,22 @@ fn put_mount(p: &mut Put, m: &Mount, s: &MountState) {
             p.u8(2);
             p.u32(i);
         }
+        From::Bind { from, lower } => {
+            p.u8(3);
+            p.bytes(from.as_bytes());
+            p.bytes(lower.as_bytes());
+        }
     }
     p.u64(m.fsid);
-    p.u8(match m.fs {
-        Fs::Apfs => 0,
-        Fs::Devfs => 1,
-    });
+    match m.fs {
+        Fs::Apfs => p.u8(0),
+        Fs::Devfs => p.u8(1),
+        Fs::Bindfs { bsize, iosize } => {
+            p.u8(2);
+            p.u32(bsize);
+            p.u32(iosize);
+        }
+    }
     p.u8(match m.vol {
         None => 0,
         Some(super::volattrs::Vol::System) => 1,
@@ -340,18 +352,22 @@ struct Got {
 fn get_mount(g: &mut Get) -> Result<Got, Bad> {
     let text = |b: Vec<u8>| String::from_utf8(b).map_err(|_| Bad(0, "a mount's text in UTF-8"));
     let on = text(g.bytes()?)?;
-    let tag = g.u8()?;
-    let i = g.u32()?;
-    let from = match tag {
-        0 => From::Devfs,
-        1 => From::Snapshot(i),
-        2 => From::Volume(i),
+    let leak = |s: String| -> &'static str { Box::leak(s.into_boxed_str()) };
+    let from = match g.u8()? {
+        0 => {
+            g.u32()?;
+            From::Devfs
+        }
+        1 => From::Snapshot(g.u32()?),
+        2 => From::Volume(g.u32()?),
+        3 => From::Bind { from: leak(text(g.bytes()?)?), lower: leak(text(g.bytes()?)?) },
         _ => return Err(Bad(0, "the source of a mount")),
     };
     let fsid = g.u64()?;
     let fs = match g.u8()? {
         0 => Fs::Apfs,
         1 => Fs::Devfs,
+        2 => Fs::Bindfs { bsize: g.u32()?, iosize: g.u32()? },
         _ => return Err(Bad(0, "a mount's filesystem")),
     };
     let vol = match g.u8()? {
@@ -380,8 +396,8 @@ fn get_mount(g: &mut Get) -> Result<Got, Bad> {
 /// time with its files given to this process's file system.
 fn apply(b: &[u8]) -> Result<(), String> {
     let g = &mut Get::new(b);
-    let head = (|| Ok::<_, Bad>((g.u64()?, g.bool()?, g.len()?, g.len()?)))();
-    let (generation, container_rw, boot, n) = head.map_err(|e| format!("its head: {e:?}"))?;
+    let head = (|| Ok::<_, Bad>((g.u64()?, g.u32()?, g.bool()?, g.len()?, g.len()?)))();
+    let (generation, mntid_gen, container_rw, boot, n) = head.map_err(|e| format!("its head: {e:?}"))?;
     let mut got = Vec::with_capacity(n);
     for i in 0..n {
         got.push(get_mount(g).map_err(|e| format!("its mount {i}: {e:?}"))?);
@@ -401,6 +417,7 @@ fn apply(b: &[u8]) -> Result<(), String> {
     }
     let added = super::kern::take_up_mounts(boot, got.into_iter().map(|m| (m.on, m.from, m.fsid, m.fs, m.vol, m.owner, m.state)).collect())?;
     super::kern::set_mount_generation(generation);
+    super::kern::set_mntid_gen(u16::try_from(mntid_gen).map_err(|_| format!("its mntid_gen {mntid_gen}, past a u_short"))?);
     if container_rw {
         super::apfsmount::container_made_writable();
     }
@@ -435,6 +452,12 @@ fn apply(b: &[u8]) -> Result<(), String> {
 /// volume's files are modelled ([`super::kern::unmodelled_files`] reports a
 /// path below one).
 fn give_files(mnt: &'static Mount) {
+    // A bindfs mount's are the directory's it binds, which this process's
+    // file system binds at its next call ([`super::kern::bind_to_give`]).
+    if let From::Bind { lower, .. } = mnt.from {
+        super::kern::bind_to_give(mnt.on, lower);
+        return;
+    }
     // Without a disk0 image no volume's files are served (the process that
     // mounted it was given none either: a path below it is reported).
     let From::Volume(i) = mnt.from else { return };
@@ -557,6 +580,23 @@ mod tests {
         let got = get_mount(g).unwrap();
         assert!(g.done());
         assert_eq!((got.on.as_str(), got.from, got.fsid, got.fs, got.vol, got.owner), ("/private/xarts", From::Volume(2), 0x0100_0007, Fs::Apfs, None, 0));
+        assert_eq!(got.state, s);
+    }
+
+    /// A bindfs mount: the path it was given and the directory it binds,
+    /// and the sizes it took from the lower mount.
+    #[test]
+    fn a_bindfs_mount_goes_through_the_bytes() {
+        let from = From::Bind { from: "../update", lower: "/usr/standalone/update" };
+        let fs = Fs::Bindfs { bsize: 4096, iosize: 1_048_576 };
+        let m = Mount::new("/usr/standalone/firmware", from, 0x2f00_0002, 0x0410_1009, fs, None, 501, None);
+        let s = MountState { flags: 0x0410_1009, lflag: 0, from_name: None, apfs_ro: None, stat: Some([9, 8, 7, 6, 5]), kern_flag: 0 };
+        let mut p = Put(Vec::new());
+        put_mount(&mut p, &m, &s);
+        let g = &mut Get::new(&p.0);
+        let got = get_mount(g).unwrap();
+        assert!(g.done());
+        assert_eq!((got.on.as_str(), got.from, got.fsid, got.fs, got.vol, got.owner), ("/usr/standalone/firmware", from, 0x2f00_0002, fs, None, 501));
         assert_eq!(got.state, s);
     }
 

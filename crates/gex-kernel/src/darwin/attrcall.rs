@@ -133,6 +133,10 @@ const OWNER_ATTRS: u32 = al::cmn::OWNERID | al::cmn::GRPID | al::cmn::ACCESSMASK
 /// (the one it was opened on), or the one `path` is on.
 fn vnode(pio: &PathIo<'_>, path: &str, md: &Metadata, name: Option<&str>, want_children: bool, want_owner: bool, on: Option<&'static Mount>) -> Result<Vn, Errno> {
     let mnt: &Mount = on.unwrap_or_else(|| mount_of(path));
+    if matches!(mnt.fs, super::kern::Fs::Bindfs { .. }) {
+        super::note_unimplemented(format!("getattrlist of {path}, a vnode of the bindfs mount on {}: vnode_getattr's attributes through bindfs_getattr (the lower vnode's, its fsid the mount's, the root's ids BIND_ROOT_INO)", mnt.on));
+        return Err(Errno::EOPNOTSUPP);
+    }
     if mnt.fs == super::kern::Fs::Devfs {
         // A listing of the directory devfs is mounted on finds the
         // directory it covers, not devfs's root.
@@ -306,6 +310,10 @@ fn volume_uuid(mnt: &Mount) -> [u8; 16] {
 fn volume(pio: &PathIo<'_>, mnt: &'static Mount, want_owner: bool, want_caps: bool) -> Result<VolInfo, Errno> {
     if mnt.fs == super::kern::Fs::Devfs {
         return devfs_volume(pio, mnt);
+    }
+    if matches!(mnt.fs, super::kern::Fs::Bindfs { .. }) {
+        super::note_unimplemented(format!("getattrlist's volume attributes of the bindfs mount on {}: bindfs_vfs_getattr's (the lower mount's capabilities with bindfs's changes, its name the covered directory's)", mnt.on));
+        return Err(Errno::EOPNOTSUPP);
     }
     // The capabilities, of the volume's superblock as the kernel holds it
     // (super::disknode::caps_facts), when they are asked for.

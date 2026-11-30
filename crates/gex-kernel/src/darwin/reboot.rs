@@ -545,6 +545,9 @@ impl Kernel {
     /// unmounted; `print_vmpage_stat` (no sysctl or boot-arg sets it) is
     /// 0.
     pub(crate) fn darwin_sync(&mut self) {
+        // Each mount's MNT_ASYNC is cleared around its sync: in the page,
+        // the system's mount list held.
+        let _system = super::mountlist::hold();
         for mnt in kern::mounts().into_iter().rev() {
             if mnt.state().lflag & (kern::MNT_LDEAD | kern::MNT_LUNMOUNT) != 0 {
                 continue;
@@ -607,6 +610,8 @@ impl Kernel {
     /// made meanwhile, one sleep of 2 seconds. (The watchdog's VFS shutdown
     /// times are the kernel's own.)
     fn darwin_vfs_unmountall(&mut self, only_non_system: bool) {
+        // In the page, the system's mount list held while its mounts go.
+        let _system = super::mountlist::hold();
         let mut sec = 1u64;
         loop {
             let (mut busy, mut count) = (0u32, 0usize);

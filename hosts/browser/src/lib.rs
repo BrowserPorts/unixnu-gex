@@ -4863,6 +4863,12 @@ fn install_panic_hook() {
         // takes anything of it (a new task's identifiers).
         if unsafe { k_present() } != 0 {
             gex_kernel::darwin::share::set_remote(gex_kernel::darwin::share::Remote { call: dc_call, park: dc_park });
+            // A Darwin process's disk nodes' image, before anything of its
+            // kernel takes up the system's state (`gex_set_darwin` installs
+            // it when that comes after).
+            if darwin_process() {
+                darwin::install_disk0();
+            }
         }
         std::panic::set_hook(Box::new(|info| {
             // Set while this hook runs: a panic inside it is not reported
@@ -12563,6 +12569,12 @@ pub extern "C" fn gex_adopt_child(
     // table would report "nothing to translate" almost at once, since `fork`
     // returns into libc. A fresh one, not the parent's copied in the image.
     install_jit(fresh_jit(&gex_xlate::Metadata::decode(&METADATA.0.borrow()).unwrap_or_default()));
+    // A Darwin child's disk nodes' image before its kernel is made, whose
+    // first open files take up the system's mount list (on a runtime whose
+    // system's state is the global kernel's already).
+    if darwin_process() && gex_kernel::darwin::share::is_remote() {
+        darwin::install_disk0();
+    }
     set_host(child_host(pid, ctx_addr, pc, sp, tls, brk));
     pc
 }
@@ -14284,6 +14296,11 @@ pub extern "C" fn gex_set_darwin() {
     gex_abi::set_commpage_fold(true);
     gex_ir::pass::set_forward_reg_consts(true);
     gex_ir::pass::set_fold_through_memory(false);
+    // Its disk nodes' image, when the system's state is the global
+    // kernel's already (`install_panic_hook` installs it otherwise).
+    if gex_kernel::darwin::share::is_remote() {
+        darwin::install_disk0();
+    }
 }
 
 /// Whether this Worker's process is a Darwin one ([`gex_set_darwin`]).

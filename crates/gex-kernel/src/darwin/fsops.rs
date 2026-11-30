@@ -247,16 +247,10 @@ impl Kernel {
     /// (EPERM); then `mount_common`. CONFIG_IMGSRC_ACCESS is not in a
     /// release kernel: `MNT_IMGSRC_BY_INDEX` is a flag like the others.
     pub(crate) fn darwin_mount(&mut self, m: &mut GuestMem<'_>, a: &[u64; 6]) -> Result<u64, Errno> {
-        // The mount list every process reads, which in the page is each
-        // process's own copy.
-        if self.darwin_system_change_refused(super::held::Kind::Mounts, "mount(2), a change to the mount list") {
-            return Err(Errno::ENOSYS);
-        }
-        let r = self.darwin_mount_inner(m, a);
-        if r.is_ok() {
-            super::held::claim(super::held::Kind::Mounts, &[], self.pid);
-        }
-        r
+        // The mount list every process reads: in the page the system's,
+        // held for the call.
+        let _system = super::mountlist::hold();
+        self.darwin_mount_inner(m, a)
     }
 
     fn darwin_mount_inner(&mut self, m: &mut GuestMem<'_>, a: &[u64; 6]) -> Result<u64, Errno> {
@@ -514,6 +508,9 @@ impl Kernel {
     /// `fmount(type, fd, flags, data)`: a mount on the directory `fd` is
     /// open on, through `mount_common` with `KERNEL_MOUNT_FMOUNT`.
     pub(crate) fn darwin_fmount(&mut self, m: &mut GuestMem<'_>, a: &[u64; 6]) -> Result<u64, Errno> {
+        // The mount list every process reads: in the page the system's,
+        // held for the call.
+        let _system = super::mountlist::hold();
         const MFSNAMELEN: usize = 15;
         const MNT_UNION: u64 = 0x20;
         const MNT_ROOTFS: u64 = 0x4000;

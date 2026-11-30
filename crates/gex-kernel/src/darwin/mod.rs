@@ -106,6 +106,7 @@ pub mod memorystatus;
 pub mod mig;
 pub mod mman;
 pub mod mk_timer;
+pub(crate) mod mountlist;
 pub mod mwl;
 pub mod noncemag;
 pub mod nvram;
@@ -865,7 +866,7 @@ impl crate::syscalls::Kernel {
     }
 
     /// Whether a change to the system-wide state `kind`, which every process
-    /// reads without asking (the mount list, a freeze), is one this process
+    /// reads without asking (a freeze), is one this process
     /// may make where the state is each process's own copy: not when
     /// another process of the page changed it, nor while another Darwin
     /// process of the page runs (its copy would not change). Reported as
@@ -879,9 +880,8 @@ impl crate::syscalls::Kernel {
 
     /// A Darwin process of the page has started (its exec): it is one of
     /// the page's from now on, and what other processes changed of the
-    /// system-wide state it reads from its start is reported: the mount
-    /// list, which every path it looks up reads, and a freeze, which every
-    /// write it makes checks.
+    /// system-wide state it reads from its start is reported: a freeze,
+    /// which every write it makes checks.
     pub fn darwin_page_start(&mut self) {
         let pid = self.pid;
         held::set_me(pid);
@@ -893,9 +893,6 @@ impl crate::syscalls::Kernel {
             self.procs.adopt_own(pid, seed);
             self.dtask.policy = self.procs.task_policy(pid);
             self.dtask.job = self.procs.job(pid);
-        }
-        if let Some(h) = held::elsewhere(held::Kind::Mounts, &[], pid) {
-            self.darwin_elsewhere("the mount list, which another process changed (mount(2), MNT_UPDATE or a shutdown's unmounts)", h);
         }
         if let Some(h) = held::elsewhere(held::Kind::Freeze, &[], pid) {
             self.darwin_elsewhere("a filesystem freeze (F_FREEZE_FS), which every write checks", h);

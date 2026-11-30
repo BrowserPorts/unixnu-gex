@@ -98,6 +98,18 @@ const MEDIA = {
 // program spends its calls), beside the test programs (wine/units.mjs).
 const UNIT_DLLS = ['ntdll.dll', 'kernelbase.dll', 'kernel32.dll', 'msvcrt.dll', 'ucrtbase.dll'];
 
+/** cp's flags for a clone of a file that shares its blocks (disk0 is 64 GB,
+ *  mostly holes, and gexc writes its clone): APFS's clonefile on macOS, a
+ *  reflink elsewhere (btrfs, XFS). */
+const CLONE = process.platform === 'darwin' ? ['-c'] : ['--reflink=always'];
+const cloneFile = (from, to) => spawnSync('cp', [...CLONE, from, to], { encoding: 'utf8' });
+/** A file's recorded Darwin owner, mode and flags (`user.gex.darwin.attrs`,
+ *  which gexc's --sysroot and tools/darwin-root-manifest.py read): macOS's
+ *  xattr, or attr's setfattr elsewhere. */
+const setAttrs = (path, value) => (process.platform === 'darwin'
+  ? execFileSync('xattr', ['-w', 'user.gex.darwin.attrs', value, path])
+  : execFileSync('setfattr', ['-n', 'user.gex.darwin.attrs', '-v', value, path]));
+
 export const outputs = { busybox: ['bb.tar.zst', 'rt-side.so'], slim: ['slim'], package: ['pkg', 'pkg-no-m64'], 'gl-probes': ['gl-probes.json'], wine64: ['wine64.tar', 'wine64-lazy.json', 'wine64'], 'win-progs': ['win-progs.tar'], 'win-media': ['win-media.tar'], 'wine64-units': ['wine64-units'], kde: ['kde'], 'wine-site': ['wine-site'], mem64: ['mem64-pick.x86', 'mem64-miss.x86', 'mem64-retry.x86', 'no-m64'], 'mesa-cold': ['mesa-cold'], 'native-progs': ['mount-tmpfs.x86', 'mount-tmpfs.a64', 'truncate-path.x86', 'truncate-path.a64', 'big-write.x86', 'big-write.a64'], 'darwin-static': ['darwin-static.json', 'darwin-static'], 'darwin-root': ['darwin-root'], 'darwin-disk': ['darwin-disk.json', 'darwin-disk'], 'darwin-dyn': ['darwin-dyn.json', 'darwin-dyn'] };
 
 /** The `darwin-static` image's programs (tests/darwin/bin, as
@@ -294,11 +306,11 @@ export const images = {
     }
     symlinkSync(realpathSync(disk0), join(out, 'disk0'));
     copyFileSync(`${disk0}.missing`, join(out, 'disk0.missing'));
-    // gexc's run, on a clone of the image (APFS's clonefile: no copy of
-    // its blocks), the image's .missing beside it.
+    // gexc's run, on a clone of the image (`cloneFile`: no copy of its
+    // blocks), the image's .missing beside it.
     const clone = join(out, '.disk0-run');
-    const cp = spawnSync('cp', ['-c', realpathSync(disk0), clone], { encoding: 'utf8' });
-    if (cp.status !== 0) return `cannot clone ${disk0} beside the work directory (cp -c: ${(cp.stderr || '').trim()}): the work directory must be on the image's APFS volume`;
+    const cp = cloneFile(realpathSync(disk0), clone);
+    if (cp.status !== 0) return `cannot clone ${disk0} beside the work directory (cp ${CLONE.join(' ')}: ${(cp.stderr || '').trim()}): the work directory must be on the image's volume, one that clones (APFS, btrfs, XFS)`;
     try {
       copyFileSync(`${disk0}.missing`, `${clone}.missing`);
       const darwinFree = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith('GEX_DARWIN_')));
@@ -348,11 +360,11 @@ export const images = {
       if (!existsSync(placed) || !readFileSync(placed).equals(readFileSync(join(out, p)))) {
         copyFileSync(join(out, p), placed);
         execFileSync('chmod', ['755', placed]);
-        execFileSync('xattr', ['-w', 'user.gex.darwin.attrs', 'uid=0 gid=0 mode=0755 flags=0', placed]);
+        setAttrs(placed, 'uid=0 gid=0 mode=0755 flags=0');
       }
       const clone = join(out, '.disk0-run');
-      const cp = spawnSync('cp', ['-c', realpathSync(disk0), clone], { encoding: 'utf8' });
-      if (cp.status !== 0) return `cannot clone ${disk0} beside the work directory (cp -c: ${(cp.stderr || '').trim()}): the work directory must be on the image's APFS volume`;
+      const cp = cloneFile(realpathSync(disk0), clone);
+      if (cp.status !== 0) return `cannot clone ${disk0} beside the work directory (cp ${CLONE.join(' ')}: ${(cp.stderr || '').trim()}): the work directory must be on the image's volume, one that clones (APFS, btrfs, XFS)`;
       try {
         copyFileSync(`${disk0}.missing`, `${clone}.missing`);
         const darwinFree = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith('GEX_DARWIN_')));
@@ -371,8 +383,8 @@ export const images = {
     // the page's boot from it must give too (test/darwin/launchd.test.js).
     {
       const clone = join(out, '.disk0-run');
-      const cp = spawnSync('cp', ['-c', realpathSync(disk0), clone], { encoding: 'utf8' });
-      if (cp.status !== 0) return `cannot clone ${disk0} beside the work directory (cp -c: ${(cp.stderr || '').trim()}): the work directory must be on the image's APFS volume`;
+      const cp = cloneFile(realpathSync(disk0), clone);
+      if (cp.status !== 0) return `cannot clone ${disk0} beside the work directory (cp ${CLONE.join(' ')}: ${(cp.stderr || '').trim()}): the work directory must be on the image's volume, one that clones (APFS, btrfs, XFS)`;
       try {
         copyFileSync(`${disk0}.missing`, `${clone}.missing`);
         const darwinFree = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith('GEX_DARWIN_')));
@@ -403,8 +415,8 @@ export const images = {
           rmSync(copy, { recursive: true, force: true });
           execFileSync('cp', ['-R', dev, copy]);
           rmSync(clone, { force: true });
-          const again = spawnSync('cp', ['-c', realpathSync(disk0), clone], { encoding: 'utf8' });
-          if (again.status !== 0) return `cannot clone ${disk0} beside the work directory (cp -c: ${(again.stderr || '').trim()})`;
+          const again = cloneFile(realpathSync(disk0), clone);
+          if (again.status !== 0) return `cannot clone ${disk0} beside the work directory (cp ${CLONE.join(' ')}: ${(again.stderr || '').trim()})`;
           try {
             const t1 = Date.now();
             const d = spawnSync(gexc, ['run', '--sysroot', root, join(root, 'sbin/launchd')], { encoding: 'utf8', timeout: 900000, env: { ...darwinFree, GEX_DARWIN_BOOT: join(out, 'boot'), GEX_DARWIN_DISK0: clone, GEX_DARWIN_STRICT: '1', GEX_DARWIN_WEB_DEVICE: copy, GEX_DARWIN_CRYPTEX1_TICKET: 'web-device' } });

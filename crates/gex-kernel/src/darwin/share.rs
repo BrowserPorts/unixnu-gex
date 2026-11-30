@@ -40,6 +40,11 @@ pub(crate) fn remote() -> Option<Remote> {
     REMOTE.get().copied()
 }
 
+/// Whether the Darwin system's state is the global kernel's ([`set_remote`]).
+pub fn is_remote() -> bool {
+    REMOTE.get().is_some()
+}
+
 /// The calls [`Remote::call`] carries.
 pub mod op {
     /// The next of one of the system's identifiers ([`super::Counter`]):
@@ -237,6 +242,14 @@ pub mod op {
     /// IODTNVRAM's sync of the system's NVRAM at a halt or restart: the
     /// request the caller's uptime.
     pub const NVRAM_SYNC: u32 = 83;
+    /// The system's mount list ([`super::super::mountlist::follow`]): the
+    /// request the version the asker last took up (8 bytes); the answer the
+    /// list's version (8 bytes), then, when that is another, the list as
+    /// last given back; the answer's length (not given) when it is longer
+    /// than the room given. A request of `u64::MAX` asks for the version
+    /// and the list's count of mounts alone (8 bytes each:
+    /// [`super::super::mountlist::system_count`]).
+    pub const MOUNTS_PEEK: u32 = 84;
 }
 
 /// Pid 1, Darwin's first process, in the kernel's group and session in
@@ -725,6 +738,10 @@ pub enum Whole {
     Jetsam = 0,
     /// The persona registry ([`super::persona`]).
     Personas = 1,
+    /// The mount list and its mounts' states ([`super::mountlist`]).
+    Mounts = 2,
+    /// The disks' opens ([`super::dkopen`]).
+    Disks = 3,
 }
 
 impl Whole {
@@ -732,6 +749,8 @@ impl Whole {
         match n {
             0 => Some(Whole::Jetsam),
             1 => Some(Whole::Personas),
+            2 => Some(Whole::Mounts),
+            3 => Some(Whole::Disks),
             _ => None,
         }
     }
@@ -740,6 +759,8 @@ impl Whole {
         match self {
             Whole::Jetsam => "the jetsam table",
             Whole::Personas => "the persona registry",
+            Whole::Mounts => "the mount list",
+            Whole::Disks => "the table of the disks' opens",
         }
     }
 }
@@ -783,7 +804,9 @@ pub(crate) fn give_whole(w: Whole, b: &[u8]) {
 pub(crate) fn whole_exited(pid: i32) -> bool {
     let a = system_procs().is_some_and(|p| super::memorystatus::system_exited(p, pid));
     let b = super::persona::system_exited(pid);
-    a || b
+    let c = super::mountlist::system_exited(pid);
+    let d = super::dkopen::system_exited(pid);
+    a || b || c || d
 }
 
 /// The loss of what process `pid`'s kernel call changed of `what`, which
@@ -1053,6 +1076,7 @@ pub fn serve(op: u32, req: &[u8], out: &mut [u8]) -> i64 {
         }
         op::SYSTEM_STRING => super::sysctl::serve_string(req, out),
         op::CORPSE_GATE => super::corpse::serve_gate(req, out),
+        op::MOUNTS_PEEK => super::mountlist::serve_peek(req, out),
         op::NVRAM_BOOT | op::NVRAM_PROPS | op::NVRAM_PROP | op::NVRAM_SET | op::NVRAM_ERRORS | op::NVRAM_IGNITION | op::NVRAM_SYNC => super::nvram::serve(op, req, out),
         op::NONCE_HASH => super::noncemag::serve_hash(out),
         op::INITPROC_GROUP => {
@@ -1120,6 +1144,8 @@ pub fn serve(op: u32, req: &[u8], out: &mut [u8]) -> i64 {
                     None => return -ENOSYS,
                 },
                 Whole::Personas => super::persona::system_take(pid, call, room),
+                Whole::Mounts => super::mountlist::system_take(pid, call, room),
+                Whole::Disks => super::dkopen::system_take(pid, call, room),
             };
             match got {
                 Taking::Held => -11,
@@ -1140,6 +1166,8 @@ pub fn serve(op: u32, req: &[u8], out: &mut [u8]) -> i64 {
                     None => return -ENOSYS,
                 },
                 Whole::Personas => super::persona::system_put(pid, &req[5..]),
+                Whole::Mounts => super::mountlist::system_put(pid, &req[5..]),
+                Whole::Disks => super::dkopen::system_put(pid, &req[5..]),
             };
             match r {
                 Ok(()) => 0,

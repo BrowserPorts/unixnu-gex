@@ -258,6 +258,11 @@ pub mod op {
     /// How many vnodes of a mount are in use, its root left out: the
     /// request the `fsid` and the root's inode number; the answer 8 bytes.
     pub const VNUSE_BUSY: u32 = 86;
+    /// The process list (`allproc`, then `zombproc`) as the system's table
+    /// has it ([`crate::proc::ProcTable::listing`]): the answer each
+    /// process's pid, parent, group (4 bytes each) and a byte, 1 for a
+    /// zombie.
+    pub const PROC_LIST: u32 = 87;
 }
 
 /// Pid 1, Darwin's first process, in the kernel's group and session in
@@ -312,6 +317,19 @@ pub(crate) fn execed(pid: i32) {
 
 /// Darwin's `setpgid` by `caller` of `pid` to `pgid`, in the system's
 /// table: its errno.
+/// The process list as the system's table has it ([`op::PROC_LIST`]).
+pub(crate) fn proc_list() -> Vec<(i32, i32, i32, bool)> {
+    let r = remote().expect("the process list through the global kernel");
+    let b = call_read(r, op::PROC_LIST, &[]);
+    assert!(b.len() % 13 == 0, "gex: the global kernel's process list is {} bytes", b.len());
+    b.chunks(13)
+        .map(|c| {
+            let w = |i: usize| i32::from_le_bytes(c[i * 4..i * 4 + 4].try_into().unwrap());
+            (w(0), w(1), w(2), c[12] != 0)
+        })
+        .collect()
+}
+
 pub(crate) fn darwin_setpgid(caller: i32, pid: i32, pgid: i32) -> Result<(), crate::errno::Errno> {
     let r = remote().expect("a Darwin setpgid through the global kernel");
     let mut req = caller.to_le_bytes().to_vec();
@@ -1128,6 +1146,20 @@ pub fn serve(op: u32, req: &[u8], out: &mut [u8]) -> i64 {
         op::CORPSE_REGISTER | op::CORPSE_FIND | op::CORPSE_REMOVE => super::corpse::serve_registry(op, req, out),
         op::NX => super::disknode::serve(req, out),
         op::VNUSE | op::VNUSE_BUSY => super::vnuse::serve(op, req, out),
+        op::PROC_LIST => {
+            let (Some(p), 0) = (system_procs(), req.len()) else { return -EINVAL };
+            let mut b = Vec::new();
+            for (pid, ppid, pgid, zombie) in p.listing() {
+                for v in [pid, ppid, pgid] {
+                    b.extend_from_slice(&v.to_le_bytes());
+                }
+                b.push(u8::from(zombie));
+            }
+            if b.len() <= out.len() {
+                out[..b.len()].copy_from_slice(&b);
+            }
+            b.len() as i64
+        }
         op::BOOT_PAYLOAD => {
             let (32, 32..) = (req.len(), out.len()) else { return -EINVAL };
             let got = BOOT_DIGEST.get_or_init(|| req.try_into().unwrap());
@@ -1580,7 +1612,7 @@ mod tests {
 
     #[test]
     fn every_call_has_a_number_of_its_own() {
-        let mut all = vec![op::NEXT, op::ORIGIN, op::SYSTEM_STRING, op::TC_SET_STATIC, op::TC_QUERY, op::TC_HAS_UUID, op::TC_LOAD, op::TC_BOOT_LOADED, op::TC_MARK_LOADED, op::CO_FORK, op::CO_ADOPT_CORPSE, op::CO_EXEC, op::CO_MEMBERSHIP, op::CO_THREAD_GROUP, op::CO_PRIVILEGED, op::CO_LEADER, op::CO_TASK_TERMINATED, op::CO_ACTIVATE, op::CO_RELEASE, op::CO_PLACE, op::CO_LIST, op::CO_CREATE, op::CO_TERMINATE, op::CO_KIND, op::CO_SET_NAME, op::HELD_CLAIM, op::HELD_HOLDER, op::HELD_LET_GO, op::HELD_ANY, op::HELD_TOUCH, op::HELD_COUNT, op::VALUE, op::BOOT_PAYLOAD, op::DEV_TIMES, op::MAILBOX_PUT, op::MAILBOX_TAKE, op::IPC_TAKE, op::IPC_PUT, op::IPC_LOST, op::WHOLE_TAKE, op::WHOLE_PUT, op::SCHED, op::PROC_SEED, op::RECORD_PUT, op::RECORD_GET, op::RECORD_EXITED, op::CHANGE_POST, op::CHANGE_TAKE, op::CHANGE_DONE, op::CHANGE_STATE, op::JOB_SET, op::DWAIT, op::SPAWN_ACK, op::SPAWN_TAKE, op::EXECED, op::DSETPGID, op::SPAWN_POLICY, op::NX, op::VNUSE, op::VNUSE_BUSY];
+        let mut all = vec![op::NEXT, op::ORIGIN, op::SYSTEM_STRING, op::TC_SET_STATIC, op::TC_QUERY, op::TC_HAS_UUID, op::TC_LOAD, op::TC_BOOT_LOADED, op::TC_MARK_LOADED, op::CO_FORK, op::CO_ADOPT_CORPSE, op::CO_EXEC, op::CO_MEMBERSHIP, op::CO_THREAD_GROUP, op::CO_PRIVILEGED, op::CO_LEADER, op::CO_TASK_TERMINATED, op::CO_ACTIVATE, op::CO_RELEASE, op::CO_PLACE, op::CO_LIST, op::CO_CREATE, op::CO_TERMINATE, op::CO_KIND, op::CO_SET_NAME, op::HELD_CLAIM, op::HELD_HOLDER, op::HELD_LET_GO, op::HELD_ANY, op::HELD_TOUCH, op::HELD_COUNT, op::VALUE, op::BOOT_PAYLOAD, op::DEV_TIMES, op::MAILBOX_PUT, op::MAILBOX_TAKE, op::IPC_TAKE, op::IPC_PUT, op::IPC_LOST, op::WHOLE_TAKE, op::WHOLE_PUT, op::SCHED, op::PROC_SEED, op::RECORD_PUT, op::RECORD_GET, op::RECORD_EXITED, op::CHANGE_POST, op::CHANGE_TAKE, op::CHANGE_DONE, op::CHANGE_STATE, op::JOB_SET, op::DWAIT, op::SPAWN_ACK, op::SPAWN_TAKE, op::EXECED, op::DSETPGID, op::SPAWN_POLICY, op::NX, op::VNUSE, op::VNUSE_BUSY, op::PROC_LIST];
         let n = all.len();
         all.sort_unstable();
         all.dedup();
@@ -1622,6 +1654,13 @@ mod tests {
         missing.extend_from_slice(&[super::super::taskpolicy::apptype::DAEMON_STANDARD, 0, 0]);
         assert_eq!(serve(op::SPAWN_POLICY, &missing, &mut f), 1);
         assert_eq!(f[0], 0);
+        // The process list is the system table's, in its order.
+        let mut b = [0u8; 4096];
+        let n = serve(op::PROC_LIST, &[], &mut b) as usize;
+        let want: Vec<u8> = t.listing().into_iter().flat_map(|(p, pp, g, z)| [p.to_le_bytes(), pp.to_le_bytes(), g.to_le_bytes()].concat().into_iter().chain([u8::from(z)])).collect();
+        assert_eq!(&b[..n], &want[..]);
+        assert!(want.chunks(13).any(|e| e[..4] == c.to_le_bytes() && e[8..12] == c.to_le_bytes()));
+        assert_eq!(serve(op::PROC_LIST, &[], &mut b[..1]), n as i64, "the room needed when there is too little");
     }
 
     #[test]

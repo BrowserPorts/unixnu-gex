@@ -76,6 +76,11 @@ impl Vnode {
         Arc::clone(&self.file.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
+    /// The path its pages are read from (the file a mapping of it opened).
+    pub(crate) fn path(&self) -> String {
+        self.file().path.clone()
+    }
+
     /// The file's size as the pager sees it: the change in progress's,
     /// where it is smaller.
     fn size(&self, resizing: Option<u64>) -> u64 {

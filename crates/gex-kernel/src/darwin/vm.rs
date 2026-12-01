@@ -354,6 +354,136 @@ impl Entries {
     }
 }
 
+/// A fork's child's entries ([`Entries::inherited`]) for a host that runs
+/// the child in a memory of its own, whose kernel has objects of its own
+/// (the page, a Worker per process): each entry, and each object one
+/// names described for that kernel to make again, an anonymous one by its
+/// size and cache mode, a file's by its host file and the path its pages
+/// are read from.
+impl Entries {
+    /// Put the entries; the objects that cannot be made again in another
+    /// memory, named: one holding pages apart from every task's memory (a
+    /// named entry's, a POSIX shared memory object's), a purgeable or
+    /// ledger-tagged one (its queue and owner this kernel's), a file's
+    /// whose file has no path.
+    pub fn put_fork(&self, p: &mut super::ipc::wire::Put) -> Vec<String> {
+        let m = self.lock();
+        let mut lost = Vec::new();
+        p.opt(self.user_wire_limit, |p, l| p.u64(l));
+        p.u64(m.user_wire_size);
+        p.len(m.ranges.len());
+        let mut objs = std::collections::BTreeSet::new();
+        for (&start, e) in &m.ranges {
+            let a = &e.attrs;
+            p.u64(start);
+            p.u64(e.end);
+            p.u64(e.offset);
+            for v in [a.kind, a.max, a.alias, a.inherit, a.behavior] {
+                p.u8(v);
+            }
+            for v in [a.zero_wired, a.no_cache, a.cow, a.jit, a.shared, a.alt] {
+                p.bool(v);
+            }
+            p.u32(u32::from(a.wired));
+            p.u32(u32::from(a.user_wired));
+            p.u64(a.obj);
+            if a.obj != 0 {
+                objs.insert(a.obj);
+            }
+        }
+        p.len(objs.len());
+        for id in objs {
+            p.u64(id);
+            let described = super::vmobject::with(id, |o| {
+                p.u64(o.size);
+                p.u32(o.cache);
+                let why = if o.hold.is_some() {
+                    Some("its pages held apart from every task's memory")
+                } else if o.purg.is_some() {
+                    Some("its purgeable state or ledger tag, and its owner")
+                } else {
+                    None
+                };
+                match &o.pager {
+                    super::vmobject::Pager::Vnode(v) => {
+                        p.u8(1);
+                        let (a, b, c) = v.key;
+                        p.u64(a);
+                        p.u64(b);
+                        p.u64(c);
+                        p.bytes(v.path().as_bytes());
+                    }
+                    super::vmobject::Pager::Anon => p.u8(0),
+                }
+                why
+            });
+            match described {
+                Some(Some(why)) => lost.push(format!("object {id} ({why})")),
+                Some(None) => {}
+                None => panic!("gex: a map entry names object {id}, which is gone"),
+            }
+        }
+        lost
+    }
+
+    /// The entries [`Entries::put_fork`] put, each object made again here
+    /// (a file's opened by `open` at its path, the same host file): the
+    /// entries, and what could not be made (its entries then map the
+    /// task's own memory, as an entry naming no object does).
+    pub fn take_fork(g: &mut super::ipc::wire::Get<'_>, open: &mut dyn FnMut(&str) -> Option<std::sync::Arc<crate::file::OpenFile>>) -> Result<(Entries, Vec<String>), super::ipc::wire::Bad> {
+        let user_wire_limit = g.opt(|g| g.u64())?;
+        let user_wire_size = g.u64()?;
+        let n = g.len()?;
+        let mut entries = Vec::with_capacity(n.min(1 << 16));
+        for _ in 0..n {
+            let (start, end, offset) = (g.u64()?, g.u64()?, g.u64()?);
+            let (kind, max, alias, inherit, behavior) = (g.u8()?, g.u8()?, g.u8()?, g.u8()?, g.u8()?);
+            let (zero_wired, no_cache, cow, jit, shared, alt) = (g.bool()?, g.bool()?, g.bool()?, g.bool()?, g.bool()?, g.bool()?);
+            let (wired, user_wired) = (g.u32()?, g.u32()?);
+            let attrs = Attrs { kind, max, alias, inherit, behavior, zero_wired, no_cache, cow, jit, shared, wired: wired as u16, user_wired: user_wired as u16, obj: g.u64()?, alt };
+            entries.push((start, Entry { end, attrs, offset }));
+        }
+        let mut lost = Vec::new();
+        let mut made: BTreeMap<u64, u64> = BTreeMap::new();
+        for _ in 0..g.len()? {
+            let (id, size, cache) = (g.u64()?, g.u64()?, g.u32()?);
+            let new = match g.u8()? {
+                0 => Some(super::vmobject::allocate(size, super::vmobject::Pager::Anon, None)),
+                1 => {
+                    let key = (g.u64()?, g.u64()?, g.u64()?);
+                    let path = String::from_utf8(g.bytes()?).map_err(|_| g.bad("a file's path"))?;
+                    match open(&path).filter(|f| f.handle.host_id() == Some(key)) {
+                        Some(f) => super::ubc::object_of(&f),
+                        None => {
+                            lost.push(format!("object {id} (the file {path}, which does not open there as the same file)"));
+                            None
+                        }
+                    }
+                }
+                _ => return Err(g.bad("an object's pager")),
+            };
+            if let Some(new) = new {
+                super::vmobject::with(new, |o| {
+                    o.size = o.size.max(size);
+                    o.cache = cache;
+                });
+                made.insert(id, new);
+            }
+        }
+        let mut map = Map::default();
+        map.user_wire_size = user_wire_size;
+        for (start, mut e) in entries {
+            e.attrs.obj = made.get(&e.attrs.obj).copied().unwrap_or(0);
+            map.put(start, e);
+        }
+        // The makers' references, given back: the entries hold theirs.
+        for &new in made.values() {
+            super::vmobject::release(new);
+        }
+        Ok((Entries { map: std::sync::Arc::new(crate::sync::Mutex::ranked(map, crate::sync::rank::ENTRIES)), jit_entry_exists: false, user_wire_limit }, lost))
+    }
+}
+
 impl Map {
     /// Entry `e` at `start`, holding a reference to its object; what was
     /// there before gives its own back.
@@ -815,6 +945,39 @@ mod tests {
             at = i.end;
         }
         out
+    }
+
+    /// A fork's child's entries in another kernel: each entry as it was,
+    /// each object it names made again there (an anonymous one of the
+    /// same size, its references the entries'); one that holds pages
+    /// apart from every task's memory is named, and does not cross.
+    #[test]
+    fn a_forks_entries_cross_with_their_objects_made_again() {
+        let obj = super::super::vmobject::allocate(8 * K, super::super::vmobject::Pager::Anon, None);
+        let held = super::super::vmobject::allocate(K, super::super::vmobject::Pager::Anon, Some(std::sync::Arc::new(super::super::vmobject::Hold { addr: 0, len: 0 })));
+        let mut e = Entries::default();
+        e.enter(0, 4 * K, Attrs { inherit: inherit::COPY, obj, ..Attrs::default() }, 0x2000);
+        e.enter(4 * K, 5 * K, Attrs { inherit: inherit::SHARE, obj: held, shared: true, ..Attrs::default() }, 0);
+        e.enter(6 * K, 8 * K, Attrs { alias: tag::MALLOC, ..Attrs::default() }, 0);
+        super::super::vmobject::release(obj);
+        super::super::vmobject::release(held);
+        let mut p = super::super::ipc::wire::Put::default();
+        let lost = e.put_fork(&mut p);
+        assert_eq!(lost, vec![format!("object {held} (its pages held apart from every task's memory)")]);
+        let g = &mut super::super::ipc::wire::Get::new(&p.0);
+        let (c, lost) = Entries::take_fork(g, &mut |_| None).unwrap();
+        assert!(g.done() && lost.is_empty());
+        let (want, got) = (e.lock().pieces_at(0, 8 * K), c.lock().pieces_at(0, 8 * K));
+        assert_eq!(want.len(), got.len());
+        for ((ws, we, wa, wo), (gs, ge, ga, go)) in want.iter().zip(&got) {
+            assert_eq!((ws, we, wo), (gs, ge, go));
+            assert_eq!(Attrs { obj: 0, ..*wa }, Attrs { obj: 0, ..*ga });
+            assert_eq!(wa.obj == 0, ga.obj == 0, "an object for each object");
+        }
+        let made = got[0].2.obj;
+        assert_ne!(made, obj, "made again, another of this kernel's");
+        assert_eq!(super::super::vmobject::refs(made), 1, "the entry's reference alone");
+        assert_eq!(super::super::vmobject::with(made, |o| o.size), Some(8 * K));
     }
 
     #[test]

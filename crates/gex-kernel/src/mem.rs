@@ -504,6 +504,104 @@ pub struct Perms {
     copy_view: Option<std::sync::Arc<Vec<(u64, u64)>>>,
 }
 
+/// A fork's child's map, as [`MemoryMap`]'s `clone` makes it, in bytes
+/// for a host that runs the child in a memory of its own (the page, a
+/// Worker per process): its mappings, page, break, placement and the
+/// ranges it knows are zero, and its table's pages a file's still or past
+/// its end. Not what is the child's memory's own: its arena and the host's
+/// hooks that grow it (its host sets them), nor its log, whose shared file
+/// mappings cross with its descriptors.
+impl MemoryMap {
+    pub fn put_fork(&self, p: &mut crate::darwin::ipc::wire::Put) {
+        let pair = |p: &mut crate::darwin::ipc::wire::Put, v: &(String, u64)| {
+            p.bytes(v.0.as_bytes());
+            p.u64(v.1);
+        };
+        let ranges = |p: &mut crate::darwin::ipc::wire::Put, v: &mut dyn Iterator<Item = (u64, u64)>| {
+            let v: Vec<(u64, u64)> = v.collect();
+            p.len(v.len());
+            for (a, b) in v {
+                p.u64(a);
+                p.u64(b);
+            }
+        };
+        p.len(self.vmas.len());
+        for v in &self.vmas {
+            p.u64(v.start);
+            p.u64(v.end);
+            p.u32(v.prot);
+            p.bytes(v.name.as_bytes());
+            p.opt(v.origin.as_ref(), pair);
+            p.opt(v.code.as_ref(), pair);
+            p.u32(v.namings);
+            p.bool(v.patched);
+        }
+        for v in [self.page, self.brk_start, self.brk_cur, self.mmap_next, self.mmap_ceiling] {
+            p.u64(v);
+        }
+        p.bool(self.banded);
+        p.opt(self.high, |p, (a, b)| {
+            p.u64(a);
+            p.u64(b);
+        });
+        p.bool(self.high_down);
+        for list in [&self.clean, &self.fixed_only, &self.host_data, &self.host_live] {
+            ranges(p, &mut list.iter().copied());
+        }
+        p.opt(self.perms.as_ref(), |p, t| {
+            ranges(p, &mut t.absent.iter().map(|(&a, &b)| (a, b)));
+            ranges(p, &mut t.copy_pending.iter().map(|(&a, &b)| (a, b)));
+        });
+    }
+
+    /// Take up a fork's child's map [`Self::put_fork`] made, in place of
+    /// this new map's mappings: its arena and hooks stay this memory's.
+    pub fn take_fork(&mut self, g: &mut crate::darwin::ipc::wire::Get<'_>) -> Result<(), crate::darwin::ipc::wire::Bad> {
+        use crate::darwin::ipc::wire::{Bad, Get};
+        let text = |g: &mut Get<'_>| -> Result<String, Bad> { String::from_utf8(g.bytes()?).map_err(|_| g.bad("a mapping's name")) };
+        let pair = |g: &mut Get<'_>| -> Result<(String, u64), Bad> { Ok((text(g)?, g.u64()?)) };
+        let ranges = |g: &mut Get<'_>| -> Result<Vec<(u64, u64)>, Bad> {
+            let n = g.len()?;
+            let mut v = Vec::with_capacity(n.min(1 << 16));
+            for _ in 0..n {
+                v.push((g.u64()?, g.u64()?));
+            }
+            Ok(v)
+        };
+        let n = g.len()?;
+        let mut vmas = Vec::with_capacity(n.min(1 << 16));
+        for _ in 0..n {
+            vmas.push(Vma { start: g.u64()?, end: g.u64()?, prot: g.u32()?, name: text(g)?, origin: g.opt(pair)?, code: g.opt(pair)?, namings: g.u32()?, patched: g.bool()? });
+        }
+        let (page, brk_start, brk_cur, mmap_next, mmap_ceiling) = (g.u64()?, g.u64()?, g.u64()?, g.u64()?, g.u64()?);
+        let banded = g.bool()?;
+        let high = g.opt(|g| Ok((g.u64()?, g.u64()?)))?;
+        let high_down = g.bool()?;
+        let (clean, fixed_only, host_data, host_live) = (ranges(g)?, ranges(g)?, ranges(g)?, ranges(g)?);
+        let perms = g.opt(|g| Ok((ranges(g)?, ranges(g)?)))?;
+        self.vmas = vmas;
+        self.page = page;
+        self.brk_start = brk_start;
+        self.brk_cur = brk_cur;
+        self.mmap_next = mmap_next;
+        self.mmap_ceiling = mmap_ceiling;
+        self.banded = banded;
+        self.high = high;
+        self.high_down = high_down;
+        self.clean = clean;
+        self.fixed_only = fixed_only;
+        self.host_data = host_data;
+        self.host_live = host_live;
+        // The child's table: all of it to be written, its pages past a
+        // file's end and its pages a file's still its objects' (as `clone`
+        // keeps them); its pmap a new one.
+        self.perms = perms.map(|(absent, copy_pending)| Perms { dirty: vec![(0, gex_abi::LIMIT64)], absent: absent.into_iter().collect(), copy_pending: copy_pending.into_iter().collect(), ..Perms::default() });
+        self.generation += 1;
+        self.publish();
+        Ok(())
+    }
+}
+
 impl Clone for Perms {
     /// A copy of the map is another memory's (a fork's child's), whose
     /// table holds nothing yet: all of it is to be written. What a kernel
@@ -2587,6 +2685,41 @@ mod tests {
         m.forget_code(at, at + 0x1000);
         let code: Vec<_> = m.vmas().iter().map(|v| (v.start, v.code.clone())).collect();
         assert_eq!(code, vec![(at, None), (at + 0x1000, Some(("/lib/x.so".into(), 0x1000)))]);
+    }
+
+    /// A fork's child's map in another memory is what `clone` makes of
+    /// it: its mappings and placement, its pages a file's still and past
+    /// its end, nothing not entered (its pmap a new one); its arena its
+    /// own.
+    #[test]
+    fn a_forks_map_in_bytes_is_its_clone() {
+        use gex_abi::PERM_PAGE;
+        let mut m = MemoryMap::new(0x100_0000);
+        m.set_page(PERM_PAGE);
+        m.set_high_arena(gex_abi::DARWIN_GUEST_FLOOR, gex_abi::LIMIT64);
+        m.keep_perms();
+        let at = gex_abi::DARWIN_GUEST_FLOOR + 0x1000_0000;
+        let anon = flags::PRIVATE | flags::ANONYMOUS | flags::FIXED;
+        m.mmap(at, 4 * PERM_PAGE, prot::READ | prot::WRITE, anon, "heap").unwrap();
+        m.mmap(at + 8 * PERM_PAGE, 2 * PERM_PAGE, prot::READ | prot::EXEC, anon, "text").unwrap();
+        m.set_absent(at + PERM_PAGE, at + 2 * PERM_PAGE);
+        m.set_copy_pending(at + 2 * PERM_PAGE, at + 3 * PERM_PAGE);
+        m.set_unentered(at + 3 * PERM_PAGE, at + 4 * PERM_PAGE);
+        m.mark_clean(at + 12 * PERM_PAGE, at + 14 * PERM_PAGE);
+        let want = m.clone();
+        let mut p = crate::darwin::ipc::wire::Put::default();
+        m.put_fork(&mut p);
+        let mut child = MemoryMap::new(0);
+        let g = &mut crate::darwin::ipc::wire::Get::new(&p.0);
+        child.take_fork(g).unwrap();
+        assert!(g.done());
+        let shape = |m: &MemoryMap| m.vmas.iter().map(|v| (v.start, v.end, v.prot, v.name.clone(), v.code.clone(), v.origin.clone())).collect::<Vec<_>>();
+        assert_eq!(shape(&child), shape(&want));
+        assert_eq!((child.page, child.mmap_next, child.mmap_ceiling, child.high, child.clean.clone()), (want.page, want.mmap_next, want.mmap_ceiling, want.high, want.clean.clone()));
+        let (c, w) = (child.perms.as_ref().unwrap(), want.perms.as_ref().unwrap());
+        assert_eq!((&c.absent, &c.copy_pending), (&w.absent, &w.copy_pending));
+        assert!(c.unentered.is_empty() && w.unentered.is_empty());
+        assert!(child.take.is_none() && child.arena.is_empty(), "its arena its own memory's");
     }
 
     /// A page not entered goes without every bit in the protection table

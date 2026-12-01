@@ -603,6 +603,13 @@ pub mod cpmu {
     static ROLLING: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     static ROLLED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+    /// A forked child's Worker (the page), its memory a copy of its
+    /// parent's: no rollup under way in it (one its parent's thread had
+    /// begun at the copy is not its own).
+    pub(crate) fn fork_reset() {
+        ROLLING.store(0, std::sync::atomic::Ordering::Release);
+    }
+
     /// A rollup of threads' counts into their task's, `f`, as a reader of
     /// [`instructions`] sees it: whole, before or after.
     pub fn rollup<R>(f: impl FnOnce() -> R) -> R {

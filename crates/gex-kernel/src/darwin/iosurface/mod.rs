@@ -1062,3 +1062,9 @@ fn unserialize(k: &mut Kernel, what: &str, b: &[u8]) -> Option<(Graph, Id)> {
         os::Parsed::Invalid => None,
     }
 }
+
+/// A forked child's Worker (the page), its memory a copy of its parent's:
+/// no surfaces.
+pub(crate) fn fork_reset() {
+    crate::fork_forget(&ROOT, None, "its surfaces");
+}

@@ -499,3 +499,9 @@ impl Kernel {
         self.darwin_answer_later(m, token, reply);
     }
 }
+
+/// A forked child's Worker (the page), its memory a copy of its parent's:
+/// no accelerator connections.
+pub(crate) fn fork_reset() {
+    crate::fork_forget(&CONNS, None, "its accelerator connections");
+}

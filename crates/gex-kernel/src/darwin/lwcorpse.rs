@@ -110,9 +110,10 @@ struct Object {
     port: Option<super::ipc::ObjId>,
 }
 
+static OBJECTS: std::sync::OnceLock<Mutex<HashMap<u64, Object>>> = std::sync::OnceLock::new();
+
 fn objects() -> std::sync::MutexGuard<'static, HashMap<u64, Object>> {
-    static O: std::sync::OnceLock<Mutex<HashMap<u64, Object>>> = std::sync::OnceLock::new();
-    O.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
+    OBJECTS.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
 }
 
 static NEXT_OBJECT: AtomicU64 = AtomicU64::new(1);
@@ -661,6 +662,17 @@ fn mig_reply_code(k: &super::ipc::msg::Kmsg) -> u64 {
         return err(MIG_TYPE_ERROR);
     }
     err(i32::from_le_bytes(k.body[8..12].try_into().unwrap()))
+}
+
+
+/// A forked child's Worker (the page), its memory a copy of its parent's:
+/// no lightweight corpses in flight.
+pub(crate) fn fork_reset() {
+    LW_CORPSE_OBJ_CNT.store(0, std::sync::atomic::Ordering::Release);
+    if let Some(m) = OBJECTS.get() {
+        crate::fork_forget(m, HashMap::new(), "its lightweight corpses");
+    }
+    crate::fork_forget(&QUEUE, std::collections::VecDeque::new(), "its lightweight corpses' deliveries");
 }
 
 #[cfg(test)]

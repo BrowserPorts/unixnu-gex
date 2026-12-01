@@ -77,9 +77,10 @@ pub struct NamedEntry {
     pub access: u32,
 }
 
+static ENTRIES: OnceLock<Mutex<HashMap<u64, NamedEntry>>> = OnceLock::new();
+
 fn entries() -> &'static Mutex<HashMap<u64, NamedEntry>> {
-    static E: OnceLock<Mutex<HashMap<u64, NamedEntry>>> = OnceLock::new();
-    E.get_or_init(Default::default)
+    ENTRIES.get_or_init(Default::default)
 }
 
 static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -524,5 +525,13 @@ impl Kernel {
             return kr::INVALID_ARGUMENT;
         }
         KERN_NOT_SUPPORTED
+    }
+}
+
+/// A forked child's Worker (the page), its memory a copy of its parent's:
+/// none of its parent's kernel objects (each is its port's, its parent's).
+pub(crate) fn fork_reset() {
+    if let Some(m) = ENTRIES.get() {
+        crate::fork_forget(m, HashMap::new(), "its named entries");
     }
 }

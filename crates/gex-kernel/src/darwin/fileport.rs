@@ -13,8 +13,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 /// The open files the file ports hold, by port number. A file stays open
 /// for as long as its port lives.
+static FILES: OnceLock<Mutex<HashMap<u32, InFlight>>> = OnceLock::new();
+
 fn files() -> &'static Mutex<HashMap<u32, InFlight>> {
-    static FILES: OnceLock<Mutex<HashMap<u32, InFlight>>> = OnceLock::new();
     FILES.get_or_init(Default::default)
 }
 
@@ -102,5 +103,13 @@ impl Kernel {
     pub(crate) fn darwin_fileport_makefd(&mut self, name: u32) -> Result<u64, Errno> {
         let file = self.darwin_fileport_file(name)?;
         self.fds.insert(file, true)
+    }
+}
+
+/// A forked child's Worker (the page), its memory a copy of its parent's:
+/// none of its parent's kernel objects (each is its port's, its parent's).
+pub(crate) fn fork_reset() {
+    if let Some(m) = FILES.get() {
+        crate::fork_forget(m, HashMap::new(), "its fileports");
     }
 }

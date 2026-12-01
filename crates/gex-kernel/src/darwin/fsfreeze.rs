@@ -171,6 +171,14 @@ pub(crate) fn reset() {
     ANY.store(false, Ordering::Release);
 }
 
+
+/// A forked child's Worker (the page), its memory a copy of its parent's:
+/// no freeze of its own.
+pub(crate) fn fork_reset() {
+    crate::fork_forget(&FROZEN, None, "its file system freeze");
+    ANY.store(false, std::sync::atomic::Ordering::Release);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

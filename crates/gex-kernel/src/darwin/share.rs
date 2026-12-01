@@ -1453,6 +1453,13 @@ pub fn serve(op: u32, req: &[u8], out: &mut [u8]) -> i64 {
     }
 }
 
+
+/// A forked child's Worker (the page), its memory a copy of its parent's:
+/// none of the system's losses seen yet.
+pub(crate) fn fork_reset() {
+    LOST_SEEN.store(0, std::sync::atomic::Ordering::Release);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

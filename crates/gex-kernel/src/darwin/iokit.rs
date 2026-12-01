@@ -1767,6 +1767,15 @@ impl crate::syscalls::Kernel {
     }
 }
 
+
+/// A forked child's Worker (the page), its memory a copy of its parent's:
+/// no IOKit connections (a fork inherits no rights to them).
+pub(crate) fn fork_reset() {
+    crate::fork_forget(&ITERATORS, Vec::new(), "its IOKit iterators");
+    crate::fork_forget(&NOTIFICATIONS, Vec::new(), "its IOKit notifications");
+    crate::fork_forget(&CLIENTS, Vec::new(), "its IOKit user clients");
+}
+
 #[cfg(test)]
 mod tests {
     /// The boot's /chosen: a property set or added on /chosen, one of a

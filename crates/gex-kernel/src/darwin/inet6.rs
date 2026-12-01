@@ -905,6 +905,13 @@ impl Kernel {
     }
 }
 
+
+/// A forked child's Worker (the page), its memory a copy of its parent's:
+/// lo0's inet6 state not taken up yet.
+pub(crate) fn fork_reset() {
+    crate::fork_forget(&LO0, None, "lo0's inet6 state");
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

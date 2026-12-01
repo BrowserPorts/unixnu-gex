@@ -89,9 +89,10 @@ pub struct ThreadCpu(Arc<Mutex<Inner>>);
 
 /// The threads running on host threads, by tid: what a host thread that
 /// ends takes its last sample of ([`host_thread_ending`]).
+static RUNNING: std::sync::OnceLock<Mutex<HashMap<i32, Weak<Mutex<Inner>>>>> = std::sync::OnceLock::new();
+
 fn running() -> std::sync::MutexGuard<'static, HashMap<i32, Weak<Mutex<Inner>>>> {
-    static R: std::sync::OnceLock<Mutex<HashMap<i32, Weak<Mutex<Inner>>>>> = std::sync::OnceLock::new();
-    R.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
+    RUNNING.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Guest thread `tid`'s host thread is ending, however its thread ended (a
@@ -396,5 +397,13 @@ impl crate::syscalls::Kernel {
         self.darwin_clock_read();
         let (numer, denom) = crate::darwin::mach::TIMEBASE;
         Ok((u128::from(u + s) * u128::from(denom) / u128::from(numer)) as u64)
+    }
+}
+
+/// A forked child's Worker (the page), its memory a copy of its parent's:
+/// none of its parent's threads running.
+pub(crate) fn fork_reset() {
+    if let Some(m) = RUNNING.get() {
+        crate::fork_forget(m, HashMap::new(), "its running threads' clocks");
     }
 }

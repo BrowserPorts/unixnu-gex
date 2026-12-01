@@ -32,9 +32,10 @@ struct Token {
     port: Option<super::ipc::ObjId>,
 }
 
+static TOKENS: std::sync::OnceLock<Mutex<HashMap<u64, Token>>> = std::sync::OnceLock::new();
+
 fn tokens() -> std::sync::MutexGuard<'static, HashMap<u64, Token>> {
-    static T: std::sync::OnceLock<Mutex<HashMap<u64, Token>>> = std::sync::OnceLock::new();
-    T.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
+    TOKENS.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
 }
 
 static NEXT: AtomicU64 = AtomicU64::new(1);
@@ -184,5 +185,13 @@ impl Kernel {
                 ipc.kmsg_destroy(kmsg, true);
             }
         }
+    }
+}
+
+/// A forked child's Worker (the page), its memory a copy of its parent's:
+/// none of its parent's kernel objects (each is its port's, its parent's).
+pub(crate) fn fork_reset() {
+    if let Some(m) = TOKENS.get() {
+        crate::fork_forget(m, HashMap::new(), "its task identity tokens");
     }
 }

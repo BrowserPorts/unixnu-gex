@@ -303,6 +303,13 @@ impl Kernel {
     }
 }
 
+
+/// A forked child's Worker (the page), its memory a copy of its parent's:
+/// its thread calls' queue none yet (its own made at their start).
+pub(crate) fn fork_reset() {
+    BELL_QUEUE.store(0, std::sync::atomic::Ordering::Release);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

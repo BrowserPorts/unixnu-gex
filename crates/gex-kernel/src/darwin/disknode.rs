@@ -1406,6 +1406,14 @@ pub fn ioctl(n: &'static Node, com: u64, data: &mut [u8]) -> Answer {
     }
 }
 
+
+/// A forked child's Worker (the page), its memory a copy of its parent's:
+/// no disk node open.
+pub(crate) fn fork_reset() {
+    crate::fork_forget(&BLOCK_VNODES, None, "its disk nodes' block vnodes");
+    crate::fork_forget(&VNODES, None, "its disk nodes' opens");
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

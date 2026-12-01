@@ -451,6 +451,13 @@ impl Kernel {
     }
 }
 
+
+/// A forked child's Worker (the page), its memory a copy of its parent's:
+/// no shared memory objects of its own (the system's are elsewhere).
+pub(crate) fn fork_reset() {
+    crate::fork_forget(&NAMES.by_name, BTreeMap::new(), "its shared memory objects");
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -944,8 +944,11 @@ async function handle(msg) {
   // `kernelStack` is this Worker's slice of the kernel's stack array. Absent for
   // the first Worker, which keeps the linked-in stack and reads the numbers out.
   // The runtime made in the pool, when this process runs on a fresh memory
-  // of its own as that one does, on the same kernel stack.
-  const pre = preattached && msg.kind === 'adopt' && msg.child?.exec && !msg.memory
+  // of its own as that one does, on the same kernel stack, and its guest:
+  // a Darwin program's runs the Darwin seed, made with its switches
+  // (`gex_set_darwin`) before anything is translated, which the pool's is
+  // not.
+  const pre = preattached && msg.kind === 'adopt' && msg.child?.exec && !msg.child?.darwin && !msg.memory
     && !msg.recycledMemory && !msg.moduleStore ? await preattached.catch(() => null) : null;
   // Made for an exec'd child and taken by something else: its memory is
   // dropped unused, and stays committed until this Worker's isolate collects

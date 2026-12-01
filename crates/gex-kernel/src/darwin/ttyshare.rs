@@ -355,6 +355,13 @@ pub(crate) fn system_exited(pid: i32) -> bool {
     true
 }
 
+
+/// A forked child's Worker (the page), its memory a copy of its parent's:
+/// no terminal sleeper of its own yet.
+pub(crate) fn fork_reset() {
+    crate::fork_forget(&LOCAL, None, "its terminal sleepers");
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

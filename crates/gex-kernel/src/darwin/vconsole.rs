@@ -78,7 +78,8 @@ struct State {
     progress_options: [u8; USER_OPTIONS_SIZE],
 }
 
-static STATE: Mutex<State> = Mutex::new(State {
+/// The console's state as the system boots with it.
+const BOOT: State = State {
     vinfo: None,
     graphics_boot: true,
     desire_text: false,
@@ -90,7 +91,9 @@ static STATE: Mutex<State> = Mutex::new(State {
     progress_white: None,
     user_options: [0; USER_OPTIONS_SIZE],
     progress_options: [0; USER_OPTIONS_SIZE],
-});
+};
+
+static STATE: Mutex<State> = Mutex::new(BOOT);
 
 fn state<R>(f: impl FnOnce(&mut State) -> R) -> R {
     f(&mut STATE.lock().unwrap_or_else(|e| e.into_inner()))
@@ -197,6 +200,13 @@ pub fn user_options() -> [u8; USER_OPTIONS_SIZE] {
 
 pub fn set_user_options(v: [u8; USER_OPTIONS_SIZE]) {
     state(|s| s.user_options = v);
+}
+
+
+/// A forked child's Worker (the page), its memory a copy of its parent's:
+/// the console's state not taken up yet, as a new process's Worker has it.
+pub(crate) fn fork_reset() {
+    crate::fork_forget(&STATE, BOOT, "the console's state");
 }
 
 #[cfg(test)]

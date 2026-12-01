@@ -136,9 +136,10 @@ struct Table {
     imp_ops: Vec<(bool, i32)>,
 }
 
+static TABLE: OnceLock<Mutex<Table>> = OnceLock::new();
+
 fn table() -> &'static Mutex<Table> {
-    static T: OnceLock<Mutex<Table>> = OnceLock::new();
-    T.get_or_init(Default::default)
+    TABLE.get_or_init(Default::default)
 }
 
 /// A process's importance as the locks see it: `task_is_importance_donor`
@@ -1255,6 +1256,15 @@ pub fn is_lock_cmd(c: u64) -> bool {
 
 /// The calls that are `flock` (for the thread-call dispatch).
 pub const FLOCK: u64 = sys::FLOCK;
+
+
+/// A forked child's Worker (the page), its memory a copy of its parent's:
+/// its locks none (its parent's are its parent's, held under its pid).
+pub(crate) fn fork_reset() {
+    if let Some(m) = TABLE.get() {
+        crate::fork_forget(m, Table::default(), "its advisory locks");
+    }
+}
 
 #[cfg(test)]
 mod tests {

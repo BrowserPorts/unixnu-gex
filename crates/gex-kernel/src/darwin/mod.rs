@@ -600,6 +600,53 @@ impl Task {
     }
 }
 
+/// A fork's child in a Worker of its own (the page), whose memory, this
+/// kernel's statics with it, starts as a copy of its parent's: before its
+/// kernel is made, the Worker is process `pid`'s, and what was its
+/// parent's own is a new process's as a new Worker has it (its vnode
+/// uses, task key, thread calls' queue, kernel objects, VM objects and
+/// purgeable queues, page cache, locks, terminal waits, IOKit, corpse and
+/// accelerator tables, the system's state held for it), each copy
+/// forgotten. What is the system's (its caches and ids, which the global
+/// kernel keeps or gives out) it keeps.
+pub fn fork_child_reset(pid: i32) {
+    held::set_me(pid);
+    vnuse::fork_reset();
+    ipc::wire::fork_reset();
+    timer::fork_reset();
+    ttyshare::fork_reset();
+    tty::fork_reset();
+    share::fork_reset();
+    ubc::fork_reset();
+    disknode::fork_reset();
+    crate::procnote::fork_reset();
+    crate::vnote::fork_reset();
+    corpse::fork_reset();
+    lwcorpse::fork_reset();
+    mig::fork_reset();
+    iokit::fork_reset();
+    accel::wire::fork_reset();
+    iosurface::fork_reset();
+    eventlink::fork_reset();
+    fileport::fork_reset();
+    taskident::fork_reset();
+    vmentry::fork_reset();
+    workinterval::fork_reset();
+    rusage::cpmu::fork_reset();
+    crate::cpu::fork_reset();
+    vmobject::fork_reset();
+    purgeable::fork_reset();
+    pagecache::fork_reset();
+    lockf::fork_reset();
+    psem::fork_reset();
+    shm::fork_reset();
+    fsfreeze::fork_reset();
+    inet6::fork_reset();
+    vconsole::fork_reset();
+    reboot::fork_reset();
+    shregion::fork_reset();
+}
+
 /// `microtime_with_abstime`: the calendar time (`p_start`) and the Mach
 /// time (`ps_start`) of a process's start, read together.
 pub fn start_times() -> ((u64, u64), u64) {

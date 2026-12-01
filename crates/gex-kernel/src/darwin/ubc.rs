@@ -76,6 +76,16 @@ impl Vnode {
         Arc::clone(&self.file.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
+    /// The path its pages are read from (the file a mapping of it opened).
+    pub(crate) fn path(&self) -> String {
+        self.file().path.clone()
+    }
+
+    /// Whether the open its pages are mapped from can write.
+    pub(crate) fn writable(&self) -> bool {
+        self.file().writable
+    }
+
     /// The file's size as the pager sees it: the change in progress's,
     /// where it is smaller.
     fn size(&self, resizing: Option<u64>) -> u64 {
@@ -322,4 +332,12 @@ fn grow(t: &Task, v: &Vnode, id: u64, size: u64) {
             let _ = g.kernel().write(gex_abi::PERM_TABLE64 + page, &bytes);
         }
     });
+}
+
+/// A forked child's Worker (the page), its memory a copy of its parent's:
+/// no process table noted yet.
+pub(crate) fn fork_reset() {
+    if let Some(m) = PROCS.get() {
+        crate::fork_forget(m, Weak::new(), "the process table its mappings are walked in");
+    }
 }

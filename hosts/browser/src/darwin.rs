@@ -161,67 +161,7 @@ fn start(h: &mut Host, path: &str, argv: &[String], envp: &[String]) -> Result<u
     let ctx_addr = h.threads[cur()].ctx_addr();
     h.kernel.next_ctx_slot.reset(ctx_slots_below(ctx_addr).max(1));
 
-    // This Worker's process, which the system's state the global kernel
-    // holds (the IPC table first) knows it by.
-    gex_kernel::darwin::held::set_me(h.kernel.pid);
-    // The disk nodes' image, installed as the Worker started
-    // ([`install_disk0`]).
-    if let Some(e) = DISK0_FAILED.lock().unwrap_or_else(|e| e.into_inner()).take() {
-        return Err(load(format!("the page's disk0: {e}")));
-    }
-    // The system boots, with the page's payload (gexc's GEX_DARWIN_BOOT):
-    // the one every Darwin process of the page boots from.
-    {
-        let files = BOOT.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        darwin::share::boot_payload(&files).map_err(|e| load(format!("the boot payload: {e}")))?;
-    }
-    h.kernel.darwin = true;
-    let tc = boot_file("TrustCache");
-    let sandbox = darwin::SandboxProfiles { platform: boot_file("sandbox_profile.bin"), builtin: boot_file("sandbox_builtin.bin"), protobox: boot_file("sandbox_protobox.bin") };
-    let device_tree = boot_file("DeviceTree");
-    // AppleImage4's Cryptex1 anchor, extracted from the kernelcache.
-    if let Some(anchor) = boot_file("img4_anchor.der") {
-        darwin::image4::set_anchor(anchor).map_err(|e| load(format!("the boot payload: {e}")))?;
-    }
-    // The system volume's owners, modes and flags.
-    let mut volume_attrs = Vec::new();
-    for vol in [darwin::volattrs::Vol::System] {
-        if let Some(spec) = boot_file(vol.file()) {
-            volume_attrs.push((vol, spec));
-        }
-    }
-    // The web device the system boots as, when the page gives one (its
-    // public files, as gexc's GEX_DARWIN_WEB_DEVICE reads them: its root's
-    // certificate, its identity, its AP ticket when signed, and its NVRAM,
-    // which holds its AP nonce generator and its nonce magazine), with the
-    // Cryptex1 ticket its own; else none, and no NVRAM. Its NVRAM is the
-    // system's, which the global kernel holds from the system's first boot
-    // (`nvram::boot_remote`), its writes kept there.
-    use darwin::preboot::{Sources, Ticket};
-    use darwin::webdevice::files;
-    let device = |name: &str| boot_file(&format!("device/{name}"));
-    let (cryptex1, nvram) = match (device(files::ROOT_CERT), device(files::IDENTITY)) {
-        (None, None) => (Sources { ticket: Ticket::Unset, nonce_hash: None, web_device: None }, None),
-        (Some(root), Some(identity)) => {
-            let Some(image) = device(files::NVRAM) else {
-                return Err(load(format!("the web device's NVRAM ({}), which holds its nonce magazine, is not given", files::NVRAM)));
-            };
-            let w = darwin::webdevice::of_files(root, &identity, None, device(files::AP_TICKET), Some(&image)).map_err(load)?;
-            let size = image.len();
-            let medium: std::sync::Arc<dyn darwin::nvram::Medium> = std::sync::Arc::new(darwin::nvram::MemMedium(std::sync::Mutex::new(image)));
-            (Sources { ticket: Ticket::WebDevice, nonce_hash: None, web_device: Some(w) }, Some(darwin::nvram::Source { medium, size, device: false }))
-        }
-        _ => return Err(load(format!("the web device's {} and {}: one is given without the other", files::ROOT_CERT, files::IDENTITY))),
-    };
-    darwin::boot(tc.as_deref(), sandbox, device_tree.as_deref(), volume_attrs, cryptex1, nvram).map_err(|e| load(format!("the boot payload: {e}")))?;
-    // The SEP's inputs, none of which the page gives: what needs the SEP
-    // stops and names what is missing.
-    darwin::sep::set_inputs(darwin::sep::core::Inputs { sepos: None, seprom: None, device_dir: None }).map_err(load)?;
-    // The page's store of the system's shared region, which every process's
-    // copy of the region is made from once one process has mapped it.
-    if unsafe { k_present() } != 0 {
-        darwin::shregion::set_region_store(darwin::shregion::RegionStore { find: region_find, get: region_get, put: region_put });
-    }
+    join_system(h).map_err(load)?;
     // A spawned child: its task, its switch to its image and its task
     // enabled, as its spawner's call does natively.
     let (img, spawn_exec): (darwin::image::DarwinImage, Option<Box<darwin::execve::Image>>) = match (first, spawned) {
@@ -651,6 +591,315 @@ pub(crate) fn spawn_stage(h: &mut Host, m: &mut GuestMem<'_>, pid_addr: u64) -> 
     Some(gex_kernel::BlockOp::SpawnStart { pid, pid_addr })
 }
 
+thread_local! {
+    /// A Darwin fork's child this Worker's call staged ([`fork_stage`]):
+    /// what its Worker takes up, until the page claims the fork
+    /// (`gex_fork_pending`), then the claimed fork's.
+    static FORK_DARWIN: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    static CLAIMED_DARWIN: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// This Worker's process is a Darwin fork's child: what its parent's
+    /// call made of it ([`gex_darwin_adopt_fork`]), until its adoption
+    /// takes it.
+    static FORK_CARRY: std::cell::RefCell<Option<Vec<u8>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The fork the page claims (`gex_fork_pending`): a Darwin one's carry
+/// goes with it, none for any other.
+pub(crate) fn fork_claimed() {
+    let b = FORK_DARWIN.with(|c| std::mem::take(&mut *c.borrow_mut()));
+    CLAIMED_DARWIN.with(|c| *c.borrow_mut() = b);
+}
+
+#[no_mangle]
+pub extern "C" fn gex_fork_darwin_ptr() -> u32 {
+    CLAIMED_DARWIN.with(|c| c.borrow().as_ptr() as u32)
+}
+
+#[no_mangle]
+pub extern "C" fn gex_fork_darwin_len() -> u32 {
+    CLAIMED_DARWIN.with(|c| c.borrow().len() as u32)
+}
+
+/// This Worker's process is a Darwin fork's child: what its parent's call
+/// made of it ([`fork_stage`]), before `gex_adopt_child`.
+#[no_mangle]
+pub extern "C" fn gex_darwin_adopt_fork(ptr: u32, len: u32) {
+    let b = shim_slice(ptr, len).to_vec();
+    FORK_CARRY.with(|c| *c.borrow_mut() = Some(b));
+}
+
+/// Whether this Worker's process is a Darwin fork's child not yet taken up.
+pub(crate) fn fork_carried() -> bool {
+    FORK_CARRY.with(|c| c.borrow().is_some())
+}
+
+/// A Darwin `fork`'s child (`Kernel::darwin_fork`'s), for a Worker of its
+/// own holding a copy of this memory, as the native host's fork makes it:
+/// its kernel this one's `fork_kernel` (`forkproc`'s copies, its task
+/// `darwin_fork_task`'s), carried with its map's entries, their objects
+/// and its memory map ([`gex_kernel::darwin::carry::put_fork`]) and the
+/// plan of this map by inheritance; its descriptors, directory, signal
+/// state and program staged as a fork's are (`do_fork`), this Worker's
+/// references to its descriptors closed. The call waits until the child's
+/// task is enabled there (fork's `ipc_task_enable` comes before its
+/// return) or its start has failed. None when the child cannot cross
+/// whole: what it would lose is said, the child let go (its task ended,
+/// its pid reaped) and the call failed with ENOSYS.
+pub(crate) fn fork_stage(h: &mut Host, m: &mut GuestMem<'_>, pid: i32, pc: u64) -> Option<gex_kernel::BlockOp> {
+    use gex_kernel::darwin::carry;
+    // Not with a sibling mid-translation: the child is a copy of this
+    // memory.
+    jit_in_held(&mut h.jit);
+    let plan = h.kernel.darwin_fork_plan();
+    let mut child = Box::new(h.kernel.fork_kernel());
+    child.pid = pid;
+    child.tid = pid;
+    let mut carried = gex_kernel::darwin::ipc::wire::Put::default();
+    let region = h.kernel.darwin_shared_region.as_ref().map(|r| r.region().env);
+    let mut lost = carry::put_fork(&child, &plan, region, &mut carried);
+    for (fd, file, _) in child.fds.entries() {
+        if !carriable(&file, pid) {
+            lost.push(format!("its descriptor {fd} ({})", file.path));
+        }
+    }
+    let fail = |h: &mut Host, child: &mut gex_kernel::syscalls::Kernel, m: &mut GuestMem<'_>, why: Vec<String>| {
+        child.darwin_task_terminate();
+        child.close_all_fds();
+        h.kernel.procs.reap(pid);
+        for l in why {
+            h.kernel.darwin_unimplemented(format!("fork's child in a Worker of its own: {l}; the call fails with ENOSYS"));
+        }
+        let _ = gex_kernel::darwin::set_result(m, h.kernel.ctx_addr, gex_kernel::Errno::ENOSYS.as_return());
+    };
+    if !lost.is_empty() {
+        fail(h, &mut child, m, lost.into_iter().map(|l| format!("{l} does not cross")).collect());
+        return None;
+    }
+    // Its descriptors (and shared file mappings), directory, signal state
+    // and program, as a fork's child's are staged: this kernel the child's
+    // meanwhile.
+    std::mem::swap(&mut h.kernel, &mut *child);
+    stage_fork_fds(h, pid, true);
+    let staged: std::collections::BTreeSet<i32> = FORK_FDS.with(|c| c.borrow().lines().filter_map(|l| l.split(' ').next()?.parse().ok()).collect());
+    let refused: Vec<String> = h.kernel.fds.entries().into_iter().filter(|(fd, ..)| !staged.contains(fd)).map(|(fd, file, _)| format!("{fd} ({})", file.path)).collect();
+    let cwd = h.kernel.caller_cwd();
+    let state = state_bytes(&h.kernel, false);
+    let exe = std::iter::once(h.kernel.exe_path.as_str()).chain(h.kernel.argv.iter().map(String::as_str)).collect::<Vec<_>>().join("\0");
+    let brk = h.kernel.mem.lock().brk_current();
+    h.kernel.fds.close_all();
+    std::mem::swap(&mut h.kernel, &mut *child);
+    if !refused.is_empty() {
+        let fds = FORK_FDS.with(|c| std::mem::take(&mut *c.borrow_mut()));
+        give_back_staged_fds(&fds, pid);
+        fail(h, &mut child, m, vec![format!("the global kernel would not hand on its descriptors {}", refused.join(", "))]);
+        return None;
+    }
+    FORK_CWD.with(|c| *c.borrow_mut() = cwd);
+    FORK_STATE.with(|c| *c.borrow_mut() = state);
+    FORK_EXE.with(|c| *c.borrow_mut() = exe);
+    FORK_DARWIN.with(|c| *c.borrow_mut() = carried.0);
+    let ctx_addr = h.threads[cur()].ctx_addr();
+    FORK.with(|f| f.set([pid as u64, pc + gex_abi::SYSCALL_INST_BYTES, ctx_addr, 0, 0, brk]));
+    drop(child);
+    Some(gex_kernel::BlockOp::SpawnStart { pid, pid_addr: 0 })
+}
+
+/// A Darwin fork's child's Worker, its memory a copy of its parent's,
+/// before its kernel is made: the kernel's statics a new process's
+/// ([`gex_kernel::darwin::fork_child_reset`]), and the host's (its thread
+/// calls' queue and Worker, which it starts again, its threads on Workers
+/// of their own, its end) as a new Worker has them.
+pub(crate) fn fork_child_reset(pid: i32) {
+    use std::sync::atomic::Ordering::{AcqRel, Acquire, Release};
+    gex_kernel::darwin::fork_child_reset(pid);
+    CALLS_Q.store(0, Release);
+    let _ = CALLS.fetch_update(AcqRel, Acquire, |c| Some(if c >= CALLS_CAN { CALLS_CAN } else { CALLS_NONE }));
+    WATCHED.store(0, Release);
+    REWATCH.store(false, Release);
+    CORPSE.store(CORPSE_NONE, Release);
+    PUBLISHED.store(false, Release);
+    CALLS_BUSY.store(false, Release);
+    gex_kernel::fork_forget(&ON_WORKERS, Vec::new(), "its threads on Workers of their own");
+}
+
+/// A Darwin fork's child's start in this Worker (`gex_adopt_child`, its
+/// kernel made as a fork's child's is, its memory its parent's copy), as
+/// the native host's fork finishes the child: what its parent's call made
+/// of it taken up ([`fork_stage`]: its task, its map's entries and their
+/// objects made again here, its memory map, its kernel's Darwin state),
+/// `region` its reference to its parent's shared region; its thread calls,
+/// its process joined and its signals; its map as its parent's by
+/// inheritance (a range not inherited a hole, every page inherited one its
+/// new pmap has not entered, its count of instructions new), what could
+/// not be had reported; `fork` returning its pid in x0 and 1 in x1; then
+/// its task enabled and its parent's call answered.
+pub(crate) fn fork_child_start(h: &mut Host, region: Option<gex_kernel::darwin::shregion::RegionRef>) {
+    use gex_kernel::darwin::{carry, share, vm, vmshare::Inherit};
+    let blob = FORK_CARRY.with(|c| c.borrow_mut().take()).expect("a Darwin fork's child's carry (gex_darwin_adopt_fork)");
+    let ctx_addr = h.threads[cur()].ctx_addr();
+    if let Err(e) = join_system(h) {
+        panic!("gex: fork's child {}: its Worker cannot join the system its parent booted from: {e}", h.kernel.pid);
+    }
+    let k = &mut h.kernel;
+    let pid = k.pid;
+    let ppid = k.procs.ppid(pid);
+    k.darwin = true;
+    // The system's mounts and the boot's grafts, as each process of the
+    // page joins them, before its map's files are opened again.
+    k.vfs.refresh();
+    k.darwin_follow_system_mounts();
+    k.darwin_boot_grafts();
+    let vfs = k.vfs.clone();
+    let mut open = |path: &str, writable: bool| {
+        use gex_kernel::fs::oflags::{O_RDONLY, O_RDWR};
+        let flags = if writable { O_RDWR } else { O_RDONLY };
+        vfs.open(path, flags, 0).ok().map(|f| gex_kernel::file::OpenFile::new(f, path.to_string(), flags, true, writable))
+    };
+    let g = &mut gex_kernel::darwin::ipc::wire::Get::new(&blob);
+    let f = match carry::take_fork(g, &k.mem, &mut open) {
+        Ok(f) if g.done() => f,
+        other => panic!("gex: fork's child {pid}: what its parent's call made of it did not come whole ({:?})", other.err()),
+    };
+    // Its map's mappings, which the host's arena starts above.
+    for v in k.mem.lock().vmas() {
+        ADOPTED_TOP.fetch_max(v.end, std::sync::atomic::Ordering::Release);
+    }
+    FORK_MAPPED.store(true, std::sync::atomic::Ordering::Release);
+    k.dtask = f.task;
+    k.exe_path = f.exe_path;
+    k.argv = f.argv;
+    k.envp = f.envp;
+    k.darwin_dyld_infos = f.dyld_infos;
+    k.darwin_dyld_infos_size = f.dyld_infos_size;
+    k.darwin_dyld_final = false;
+    {
+        let t = k.signals.thread();
+        t.set_darwin_id(f.thread_id);
+        t.set_tsd(f.tsd);
+    }
+    // Its reference to its parent's shared region: the one the copy of its
+    // parent's kernel holds, else the system's region for its parent's
+    // environment, its contents taken up here.
+    k.darwin_shared_region = region;
+    if k.darwin_shared_region.is_none() {
+        if let Some(env) = f.region {
+            if let Err(e) = k.darwin_fork_child_region(env) {
+                k.darwin_unimplemented(format!("fork's child in a Worker of its own: its parent's shared region ({e})"));
+            }
+        }
+    }
+    calls_init(k);
+    k.darwin_page_start();
+    if k.sig_tid == 0 {
+        let tid = k.tid;
+        k.thread_sig(tid);
+    }
+    k.darwin_signals_init();
+    k.darwin_nofile_sync();
+    k.darwin_ipc_leave();
+    k.darwin_publish();
+    let mut gm = guest();
+    k.darwin_thread_counts_at(&mut gm, ctx_addr, true);
+    k.darwin_fork_child_vm(&mut gm, &f.plan);
+    // A range inherited by share is its parent's pages themselves, which
+    // another Worker's memory cannot have; a file's shared mapping is
+    // kept in step with the file as every process's of the page is.
+    let unshared: Vec<(u64, u64)> = f
+        .plan
+        .iter()
+        .filter(|r| r.how == Inherit::Share)
+        .flat_map(|r| k.dtask.vm.pieces(r.start, r.end))
+        .filter(|(_, _, a)| a.kind != vm::kind::FILE_SHARED)
+        .map(|(s, e, _)| (s, e))
+        .collect();
+    k.darwin_fork_unshared(&unshared);
+    for l in f.lost {
+        k.darwin_unimplemented(format!("fork's child in a Worker of its own: its map's {l}, made here as the task's own memory"));
+    }
+    let _ = gex_kernel::darwin::set_result(&mut gm, ctx_addr, pid as u64);
+    let _ = gm.write_u64(ctx_addr + ctx::x(1) as u64, 1);
+    k.darwin_task_enable();
+    share::spawn_started(pid, ppid, 0);
+    // Its thread-call Worker, which the page starts now.
+    let _ = CALLS.compare_exchange(CALLS_CAN, CALLS_WANTED, std::sync::atomic::Ordering::AcqRel, std::sync::atomic::Ordering::Acquire);
+}
+
+/// This Worker's process is a Darwin fork's child whose map its carry
+/// gave ([`fork_child_start`]): the host's map of its regions
+/// (`gex_adopt_vma_blob`) is not adopted over it.
+pub(crate) static FORK_MAPPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A Darwin process of the page joins the booted system, as each Worker's
+/// process does at its start (a program's, or a fork's child's): this
+/// Worker's process is its, the system boots here with the page's payload
+/// (gexc's GEX_DARWIN_BOOT), the SEP's inputs (none) and the page's store
+/// of the system's shared region.
+fn join_system(h: &mut Host) -> Result<(), String> {
+    use gex_kernel::darwin;
+    // This Worker's process, which the system's state the global kernel
+    // holds (the IPC table first) knows it by.
+    gex_kernel::darwin::held::set_me(h.kernel.pid);
+    // The disk nodes' image, installed as the Worker started
+    // ([`install_disk0`]).
+    if let Some(e) = DISK0_FAILED.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        return Err(format!("the page's disk0: {e}"));
+    }
+    // The system boots, with the page's payload (gexc's GEX_DARWIN_BOOT):
+    // the one every Darwin process of the page boots from.
+    {
+        let files = BOOT.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        darwin::share::boot_payload(&files).map_err(|e| format!("the boot payload: {e}"))?;
+    }
+    h.kernel.darwin = true;
+    let tc = boot_file("TrustCache");
+    let sandbox = darwin::SandboxProfiles { platform: boot_file("sandbox_profile.bin"), builtin: boot_file("sandbox_builtin.bin"), protobox: boot_file("sandbox_protobox.bin") };
+    let device_tree = boot_file("DeviceTree");
+    // AppleImage4's Cryptex1 anchor, extracted from the kernelcache.
+    if let Some(anchor) = boot_file("img4_anchor.der") {
+        darwin::image4::set_anchor(anchor).map_err(|e| format!("the boot payload: {e}"))?;
+    }
+    // The system volume's owners, modes and flags.
+    let mut volume_attrs = Vec::new();
+    for vol in [darwin::volattrs::Vol::System] {
+        if let Some(spec) = boot_file(vol.file()) {
+            volume_attrs.push((vol, spec));
+        }
+    }
+    // The web device the system boots as, when the page gives one (its
+    // public files, as gexc's GEX_DARWIN_WEB_DEVICE reads them: its root's
+    // certificate, its identity, its AP ticket when signed, and its NVRAM,
+    // which holds its AP nonce generator and its nonce magazine), with the
+    // Cryptex1 ticket its own; else none, and no NVRAM. Its NVRAM is the
+    // system's, which the global kernel holds from the system's first boot
+    // (`nvram::boot_remote`), its writes kept there.
+    use darwin::preboot::{Sources, Ticket};
+    use darwin::webdevice::files;
+    let device = |name: &str| boot_file(&format!("device/{name}"));
+    let (cryptex1, nvram) = match (device(files::ROOT_CERT), device(files::IDENTITY)) {
+        (None, None) => (Sources { ticket: Ticket::Unset, nonce_hash: None, web_device: None }, None),
+        (Some(root), Some(identity)) => {
+            let Some(image) = device(files::NVRAM) else {
+                return Err(format!("the web device's NVRAM ({}), which holds its nonce magazine, is not given", files::NVRAM));
+            };
+            let w = darwin::webdevice::of_files(root, &identity, None, device(files::AP_TICKET), Some(&image))?;
+            let size = image.len();
+            let medium: std::sync::Arc<dyn darwin::nvram::Medium> = std::sync::Arc::new(darwin::nvram::MemMedium(std::sync::Mutex::new(image)));
+            (Sources { ticket: Ticket::WebDevice, nonce_hash: None, web_device: Some(w) }, Some(darwin::nvram::Source { medium, size, device: false }))
+        }
+        _ => return Err(format!("the web device's {} and {}: one is given without the other", files::ROOT_CERT, files::IDENTITY)),
+    };
+    darwin::boot(tc.as_deref(), sandbox, device_tree.as_deref(), volume_attrs, cryptex1, nvram).map_err(|e| format!("the boot payload: {e}"))?;
+    // The SEP's inputs, none of which the page gives: what needs the SEP
+    // stops and names what is missing.
+    darwin::sep::set_inputs(darwin::sep::core::Inputs { sepos: None, seprom: None, device_dir: None })?;
+    // The page's store of the system's shared region, which every process's
+    // copy of the region is made from once one process has mapped it.
+    if unsafe { k_present() } != 0 {
+        darwin::shregion::set_region_store(darwin::shregion::RegionStore { find: region_find, get: region_get, put: region_put });
+    }
+    Ok(())
+}
+
 /// A spawned child's start in this Worker, from what its spawner's call
 /// made of it, as the native host's `start_darwin_spawn` starts one: its
 /// task and its thread's id taken up; one of the page's processes; its
@@ -793,9 +1042,10 @@ pub(crate) fn abandoned(in_call: bool) {
 
 /// The threads started on Workers of their own ([`adopted`]) that have not
 /// ended: what [`task_end`] ends with the process.
+static ON_WORKERS: std::sync::Mutex<Vec<i32>> = std::sync::Mutex::new(Vec::new());
+
 fn on_workers() -> std::sync::MutexGuard<'static, Vec<i32>> {
-    static ON: std::sync::Mutex<Vec<i32>> = std::sync::Mutex::new(Vec::new());
-    ON.lock().unwrap_or_else(|e| e.into_inner())
+    ON_WORKERS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// The kernel's per-thread clocks (`workq::set_thread_time`): each Darwin
@@ -1789,9 +2039,9 @@ pub(crate) fn woken(k: &mut gex_kernel::syscalls::Kernel) {
 
 /// The Darwin calls that make a process the page does not start yet,
 /// refused before the kernel takes them, so that nothing of the child is
-/// made: `fork` and `vfork` (a forked Darwin process's memory and task,
-/// `darwin_fork_plan`'s inheritance). Reported, and the call fails with
-/// ENOSYS; false for any other call.
+/// made: `vfork` (`proc_vfork`'s child, which runs on its parent's map
+/// while the parent waits). Reported, and the call fails with ENOSYS;
+/// false for any other call.
 pub(crate) fn refused(k: &mut gex_kernel::syscalls::Kernel, m: &mut GuestMem<'_>) -> bool {
     use gex_kernel::darwin;
     let raw = m.read_u64(k.ctx_addr + darwin::NR_SLOT as u64).unwrap_or(!0);
@@ -1799,7 +2049,6 @@ pub(crate) fn refused(k: &mut gex_kernel::syscalls::Kernel, m: &mut GuestMem<'_>
         return false;
     }
     let what = match darwin::bsd_syscode(m, k.ctx_addr, raw) {
-        2 => "fork",
         66 => "vfork",
         _ => return false,
     };

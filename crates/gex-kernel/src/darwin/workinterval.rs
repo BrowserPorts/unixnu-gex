@@ -99,8 +99,9 @@ static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
 /// The intervals the joinable ones' ports hold, by id. One stays for as
 /// long as its port has a send right.
+static PORTED: OnceLock<Mutex<HashMap<u64, Arc<WorkInterval>>>> = OnceLock::new();
+
 fn ported() -> &'static Mutex<HashMap<u64, Arc<WorkInterval>>> {
-    static PORTED: OnceLock<Mutex<HashMap<u64, Arc<WorkInterval>>>> = OnceLock::new();
     PORTED.get_or_init(Default::default)
 }
 
@@ -365,5 +366,13 @@ impl Kernel {
     /// The call, if it is this one.
     pub(crate) fn darwin_work_interval_call(&mut self, m: &mut GuestMem<'_>, raw: u64, a: &[u64; 6]) -> Option<Result<u64, Errno>> {
         (raw == sys::WORK_INTERVAL_CTL).then(|| self.darwin_work_interval_ctl(m, a))
+    }
+}
+
+/// A forked child's Worker (the page), its memory a copy of its parent's:
+/// none of its parent's kernel objects (each is its port's, its parent's).
+pub(crate) fn fork_reset() {
+    if let Some(m) = PORTED.get() {
+        crate::fork_forget(m, HashMap::new(), "its work intervals' ports");
     }
 }

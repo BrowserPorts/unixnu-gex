@@ -75,9 +75,10 @@ struct Table {
     next: u64,
 }
 
+static TABLE: OnceLock<Mutex<Table>> = OnceLock::new();
+
 fn table() -> &'static Mutex<Table> {
-    static T: OnceLock<Mutex<Table>> = OnceLock::new();
-    T.get_or_init(|| Mutex::new(Table { objects: HashMap::new(), files: HashMap::new(), next: 1 }))
+    TABLE.get_or_init(|| Mutex::new(Table { objects: HashMap::new(), files: HashMap::new(), next: 1 }))
 }
 
 fn lock() -> std::sync::MutexGuard<'static, Table> {
@@ -181,6 +182,15 @@ pub fn with<R>(id: u64, f: impl FnOnce(&mut Object) -> R) -> Option<R> {
 /// Object `id`'s references (`ref_count`).
 pub fn refs(id: u64) -> u64 {
     with(id, |o| o.refs).unwrap_or(0)
+}
+
+
+/// A forked child's Worker (the page), its memory a copy of its parent's:
+/// none of its parent's objects (its own are made again from the entries it inherits, `carry::take_fork`).
+pub(crate) fn fork_reset() {
+    if let Some(m) = TABLE.get() {
+        crate::fork_forget(m, Table { objects: HashMap::new(), files: HashMap::new(), next: 1 }, "its VM objects");
+    }
 }
 
 #[cfg(test)]

@@ -437,6 +437,105 @@ pub fn put_task(t: &Task, p: &mut Put) -> Vec<&'static str> {
     lost
 }
 
+/// A fork's child, as its parent's call made it (`fork_kernel`), for a
+/// host that runs it in a memory of its own (the page): its task
+/// ([`put_task`]), its map's entries and the objects they name
+/// ([`super::vm::Entries::put_fork`]), its memory map
+/// ([`crate::mem::MemoryMap::put_fork`]), its parent's map by inheritance
+/// (`plan`, which the child's map follows once it has its parent's pages),
+/// and what of its kernel a fork copies: its thread's id and TSD base,
+/// dyld's image info range, its parent's shared region's environment
+/// (`region`, which the child's reference is to), and its program's path,
+/// arguments and environment. The parts that do not cross, named.
+pub fn put_fork(child: &crate::syscalls::Kernel, plan: &[super::vmshare::ForkRange], region: Option<super::shregion::Env>, p: &mut Put) -> Vec<String> {
+    use super::vmshare::Inherit;
+    let mut lost: Vec<String> = put_task(&child.dtask, p).into_iter().map(|f| format!("its task's {f}")).collect();
+    lost.extend(child.dtask.vm.put_fork(p).into_iter().map(|o| format!("its map's {o}")));
+    child.mem.lock().put_fork(p);
+    p.len(plan.len());
+    for r in plan {
+        p.u64(r.start);
+        p.u64(r.end);
+        p.u8(match r.how {
+            Inherit::Copy => 0,
+            Inherit::Share => 1,
+            Inherit::None => 2,
+        });
+        p.bool(r.own_pmap);
+    }
+    let t = child.signals.thread();
+    p.u64(t.darwin_id());
+    p.u64(t.tsd());
+    p.u64(child.darwin_dyld_infos);
+    p.u64(child.darwin_dyld_infos_size);
+    p.opt(region, |p, e| {
+        p.i32(e.cputype);
+        p.i32(e.cpu_subtype);
+        p.bool(e.is_64bit);
+        p.bool(e.driverkit);
+    });
+    p.bytes(child.exe_path.as_bytes());
+    for list in [&child.argv, &child.envp] {
+        p.len(list.len());
+        for s in list.iter() {
+            p.bytes(s.as_bytes());
+        }
+    }
+    lost
+}
+
+/// What [`put_fork`] put, taken up: the task (its map's entries in it,
+/// each object made again here, a file's opened by `open` at its path),
+/// the child's memory map taken into `mm`.
+pub struct Forked {
+    pub task: Task,
+    pub plan: Vec<super::vmshare::ForkRange>,
+    pub thread_id: u64,
+    pub tsd: u64,
+    pub dyld_infos: u64,
+    pub dyld_infos_size: u64,
+    pub region: Option<super::shregion::Env>,
+    pub exe_path: String,
+    pub argv: Vec<String>,
+    pub envp: Vec<String>,
+    /// The objects that could not be made again here.
+    pub lost: Vec<String>,
+}
+
+pub fn take_fork(g: &mut Get<'_>, mm: &crate::mem::Mm, open: &mut dyn FnMut(&str, bool) -> Option<Arc<crate::file::OpenFile>>) -> Result<Forked, Bad> {
+    use super::vmshare::{ForkRange, Inherit};
+    let mut task = get_task(g)?;
+    let (entries, lost) = super::vm::Entries::take_fork(g, open)?;
+    task.vm = entries;
+    let mut task = task.with_wire_ledger();
+    task.vm.jit_entry_exists = false;
+    mm.lock().take_fork(g)?;
+    let n = g.len()?;
+    let mut plan = Vec::with_capacity(n.min(1 << 16));
+    for _ in 0..n {
+        let (start, end) = (g.u64()?, g.u64()?);
+        let how = match g.u8()? {
+            0 => Inherit::Copy,
+            1 => Inherit::Share,
+            2 => Inherit::None,
+            _ => return Err(g.bad("a range's inheritance")),
+        };
+        plan.push(ForkRange { start, end, how, own_pmap: g.bool()? });
+    }
+    let text = |g: &mut Get<'_>| -> Result<String, Bad> { String::from_utf8(g.bytes()?).map_err(|_| g.bad("a string")) };
+    let (thread_id, tsd, dyld_infos, dyld_infos_size) = (g.u64()?, g.u64()?, g.u64()?, g.u64()?);
+    let region = g.opt(|g| Ok(super::shregion::Env { cputype: g.i32()?, cpu_subtype: g.i32()?, is_64bit: g.bool()?, driverkit: g.bool()? }))?;
+    let exe_path = text(g)?;
+    let mut lists = [Vec::new(), Vec::new()];
+    for list in lists.iter_mut() {
+        for _ in 0..g.len()? {
+            list.push(text(g)?);
+        }
+    }
+    let [argv, envp] = lists;
+    Ok(Forked { task, plan, thread_id, tsd, dyld_infos, dyld_infos_size, region, exe_path, argv, envp, lost })
+}
+
 /// The task [`put_task`] put.
 pub fn get_task(g: &mut Get<'_>) -> Result<Task, Bad> {
     use std::sync::atomic::{AtomicU32, AtomicU64};
@@ -624,6 +723,49 @@ mod tests {
         let mut p = Put::default();
         assert!(put_task(t, &mut p).is_empty());
         p.0
+    }
+
+    /// A fork's child, as its parent's call made it, crosses whole: its
+    /// task, its map's entries (inheritance and all), its memory map, the
+    /// plan of its parent's map, and its kernel's Darwin state.
+    #[test]
+    fn a_forked_child_crosses_whole() {
+        use super::super::vm::{inherit, Attrs};
+        let mut k = Kernel::new(0x1000, 0x10000, "/prog".into());
+        k.darwin = true;
+        k.darwin_use_pages();
+        k.argv = vec!["/prog".into(), "-x".into()];
+        k.envp = vec!["A=1".into()];
+        k.darwin_dyld_infos = 0x1_8000_0000;
+        k.darwin_dyld_infos_size = 0x1000;
+        let base = gex_abi::DARWIN_GUEST_FLOOR + 0x1000_0000;
+        const P: u64 = 0x4000;
+        {
+            let mut mm = k.mem.lock();
+            mm.set_high_arena(gex_abi::DARWIN_GUEST_FLOOR, gex_abi::LIMIT64);
+            let anon = crate::mem::flags::PRIVATE | crate::mem::flags::ANONYMOUS | crate::mem::flags::FIXED;
+            mm.mmap(base, 4 * P, 3, anon, "heap").unwrap();
+        }
+        k.dtask.vm.enter_anon(base, base + 4 * P, Attrs::default(), false);
+        k.dtask.vm.update(base + 2 * P, base + 4 * P, |a| a.inherit = inherit::NONE);
+        let mapped: Vec<(u64, u64)> = k.mem.lock().vmas().iter().map(|v| (v.start, v.end)).collect();
+        k.dtask.vm.fork(&mapped);
+        let plan = k.darwin_fork_plan();
+        let child = k.fork_kernel();
+        let mut p = Put::default();
+        let lost = put_fork(&child, &plan, Some(super::super::shregion::Env::arm64(false)), &mut p);
+        assert!(lost.is_empty(), "{lost:?}");
+        let mm = crate::mem::Mm::new(crate::mem::MemoryMap::new(0));
+        let g = &mut Get::new(&p.0);
+        let f = take_fork(g, &mm, &mut |_, _| None).unwrap();
+        assert!(g.done() && f.lost.is_empty());
+        assert_eq!(f.plan, plan);
+        assert_eq!((f.task.uniqueid, f.task.task_uniqueid, f.task.original_ppid), (child.dtask.uniqueid, child.dtask.task_uniqueid, child.dtask.original_ppid));
+        assert_eq!(f.task.vm.lock().pieces_at(base, base + 4 * P), child.dtask.vm.lock().pieces_at(base, base + 4 * P));
+        assert_eq!(mm.lock().vmas().iter().map(|v| (v.start, v.end, v.prot)).collect::<Vec<_>>(), child.mem.lock().vmas().iter().map(|v| (v.start, v.end, v.prot)).collect::<Vec<_>>());
+        assert_eq!((f.thread_id, f.tsd), (child.signals.thread().darwin_id(), child.signals.thread().tsd()));
+        assert_eq!((f.dyld_infos, f.dyld_infos_size, f.region), (0x1_8000_0000, 0x1000, Some(super::super::shregion::Env::arm64(false))));
+        assert_eq!((f.exe_path.as_str(), f.argv.clone(), f.envp.clone()), ("/prog", k.argv.clone(), k.envp.clone()));
     }
 
     /// Every part of a spawned child's task that crosses comes back as it

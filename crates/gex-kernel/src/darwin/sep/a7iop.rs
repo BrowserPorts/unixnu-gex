@@ -303,9 +303,13 @@ mod tests {
             d.post_mailbox(Message(i), false).unwrap();
         }
         let h = Arc::clone(&hw);
+        // The core takes the eight there (a pop of more could take the
+        // waiting post as soon as it goes in).
         let t = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(30));
-            while h.core_pop().is_ok() {}
+            for i in 0..8 {
+                assert_eq!(h.core_pop().unwrap(), i);
+            }
         });
         d.post_mailbox(Message(100), true).unwrap();
         t.join().unwrap();

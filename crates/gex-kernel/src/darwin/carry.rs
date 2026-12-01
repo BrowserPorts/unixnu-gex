@@ -536,6 +536,92 @@ pub fn take_fork(g: &mut Get<'_>, mm: &crate::mem::Mm, open: &mut dyn FnMut(&str
     Ok(Forked { task, plan, thread_id, tsd, dyld_infos, dyld_infos_size, region, exe_path, argv, envp, lost })
 }
 
+/// An exec in place's process, its kernel switched over to the image its
+/// call activated (`darwin_exec_switch`, made in the process's own
+/// kernel, where its old task's ports and threads were), for a host that
+/// runs the image in a memory of its own (the page): its task
+/// ([`put_task`]) with its usage as an exec keeps it, the activated image
+/// ([`put_image`]), its new thread's id, and the figures of its ended
+/// threads the process table keeps (their times, runnable time and
+/// instructions). The parts that do not cross, named.
+pub fn put_exec(k: &crate::syscalls::Kernel, img: &super::execve::Image, p: &mut Put) -> Vec<&'static str> {
+    // Its usage, its timers and its new thread's record cross below: the
+    // timers as the switch inherited them (`darwin_inherit_itimers`),
+    // the thread's signal state as the switch left it, nothing else of
+    // the thread's but what a new thread has and what the timers' arming
+    // makes again.
+    let t = &k.dtask;
+    let mut lost: Vec<&'static str> = put_task(t, p).into_iter().filter(|f| !matches!(*f, "rusage" | "threads" | "realtimer" | "vtimers")).collect();
+    let tid = if k.sig_tid != 0 { k.sig_tid } else { k.tid };
+    let others = t.threads.map.keys().any(|&i| i != tid);
+    let me = t.threads.map.get(&tid);
+    let fresh_but_sig = me.is_none_or(|d| {
+        let mut f = super::thread::DThread::default();
+        f.sig = d.sig;
+        f.vtimer_saves = d.vtimer_saves;
+        format!("{d:?}") == format!("{f:?}")
+    });
+    if others || !fresh_but_sig {
+        lost.push("threads");
+    }
+    t.rusage.put_exec(p);
+    p.opt(me.map(|d| d.sig), |p, s| {
+        for v in [s.ss_sp, s.ss_size, s.sigreturn_token, s.far] {
+            p.u64(v);
+        }
+        p.u32(s.ss_flags);
+        p.bool(s.altstack);
+        p.u32(s.pending_sigreturn);
+        p.u32(s.esr);
+        p.bool(s.esr_unknown);
+    });
+    for v in [t.realtimer.itv, t.vtimers[0], t.vtimers[1]] {
+        p.u64(v.interval);
+        p.u64(v.value);
+    }
+    put_image(img, p);
+    p.u64(k.signals.thread().darwin_id());
+    let (user, sys) = k.procs.dead_cpu(k.pid);
+    p.u64(user);
+    p.u64(sys);
+    p.u64(k.procs.dead_runnable(k.pid));
+    p.u64(k.procs.dead_instructions(k.pid));
+    lost
+}
+
+/// What [`put_exec`] put, taken up.
+pub struct Execed {
+    pub task: Task,
+    /// Its new thread's signal state, as the switch left it.
+    pub sig: Option<super::signal::ThreadSig>,
+    /// Its real timer and its virtual and profiling timers, as the exec
+    /// inherited them.
+    pub realtimer: super::itimer::Itimerval,
+    pub vtimers: [super::itimer::Itimerval; 2],
+    pub image: super::execve::Image,
+    pub thread_id: u64,
+    pub dead_cpu: (u64, u64),
+    pub dead_runnable: u64,
+    pub dead_instructions: u64,
+}
+
+pub fn take_exec(g: &mut Get<'_>) -> Result<Execed, Bad> {
+    let task = get_task(g)?;
+    task.rusage.take_exec(g)?;
+    let sig = g.opt(|g| {
+        let (ss_sp, ss_size, sigreturn_token, far) = (g.u64()?, g.u64()?, g.u64()?, g.u64()?);
+        Ok(super::signal::ThreadSig { ss_sp, ss_size, sigreturn_token, far, ss_flags: g.u32()?, altstack: g.bool()?, pending_sigreturn: g.u32()?, esr: g.u32()?, esr_unknown: g.bool()? })
+    })?;
+    let mut tv = [super::itimer::Itimerval::default(); 3];
+    for v in tv.iter_mut() {
+        *v = super::itimer::Itimerval { interval: g.u64()?, value: g.u64()? };
+    }
+    let image = get_image(g)?;
+    let thread_id = g.u64()?;
+    let dead_cpu = (g.u64()?, g.u64()?);
+    Ok(Execed { task, sig, realtimer: tv[0], vtimers: [tv[1], tv[2]], image, thread_id, dead_cpu, dead_runnable: g.u64()?, dead_instructions: g.u64()? })
+}
+
 /// The task [`put_task`] put.
 pub fn get_task(g: &mut Get<'_>) -> Result<Task, Bad> {
     use std::sync::atomic::{AtomicU32, AtomicU64};

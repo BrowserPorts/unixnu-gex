@@ -494,6 +494,21 @@ impl Kernel {
         }
     }
 
+    /// An exec in place's switch, made in another memory's kernel (the
+    /// page's old Worker), gone on with here where the image runs: the new
+    /// thread's signal state `sig` as the switch left it, the CPU limit's
+    /// timer, and the timers the exec inherited (`real`, `vtimers`) armed
+    /// here, as the switch armed them.
+    pub fn darwin_exec_resume(&mut self, sig: Option<super::signal::ThreadSig>, real: super::itimer::Itimerval, vtimers: [super::itimer::Itimerval; 2]) {
+        if let Some(s) = sig {
+            self.darwin_me().sig = s;
+        }
+        if self.dtask.rlim_cpu != (0, 0) {
+            self.darwin_vtimer_set(super::itimer::vt::RLIM);
+        }
+        self.darwin_inherit_itimers(super::itimer::RealTimer { itv: real, rtime: 0, call: None }, vtimers);
+    }
+
     /// `exec_handle_sugid` of a set-id image: one whose set-user-id owner
     /// is not the caller's effective user, or whose set-group-id group is
     /// not its effective group (a member's leaves P_SUGID clear). A

@@ -400,6 +400,19 @@ pub(crate) fn stage_darwin_spawn(parts: [Vec<u8>; 5]) {
     EXEC_PARTS.with(|p| *p.borrow_mut() = parts);
 }
 
+/// A Darwin process's exec in place (`darwin::exec_in_place`), before its
+/// parts are staged (`stage_exec_parts`): its Worker a Darwin one's, in a
+/// 64-bit memory.
+pub(crate) fn stage_darwin_exec() {
+    EXEC_DARWIN.with(|c| c.set(true));
+}
+
+/// The staged exec's fifth part: what the new Worker takes up before its
+/// exec (`gex_darwin_adopt_carry`), a Darwin exec in place's process.
+pub(crate) fn set_darwin_carry(b: Vec<u8>) {
+    EXEC_PARTS.with(|p| p.borrow_mut()[4] = b);
+}
+
 /// An exec's program's image span, relative to the caller's cwd, when it is
 /// a native wasm program that runs no translated code ([`wasm_program_image`]).
 pub(crate) fn exec_wasm_image(h: &Host, path: &str) -> Option<(u64, u64, u32)> {

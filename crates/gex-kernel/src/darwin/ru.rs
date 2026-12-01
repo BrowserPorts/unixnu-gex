@@ -212,6 +212,30 @@ impl Stats {
         self.unseen.fetch_or(bits, Ordering::AcqRel);
     }
 
+    /// What an exec's process keeps of these (the proc's `p_stats`, and
+    /// the task's faults its new task takes), for a host that runs the
+    /// image in a memory of its own (the page): none of them for a process
+    /// that has ended.
+    pub(crate) fn put_exec(&self, p: &mut super::ipc::wire::Put) {
+        for v in &self.p_ru {
+            p.i64(v.load(Ordering::Acquire));
+        }
+        p.u64(self.faults.load(Ordering::Acquire));
+        p.u32(self.unseen.load(Ordering::Acquire));
+        self.cru().put(p);
+    }
+
+    /// [`Stats::put_exec`]'s figures taken into this new process's.
+    pub(crate) fn take_exec(&self, g: &mut super::ipc::wire::Get<'_>) -> Result<(), super::ipc::wire::Bad> {
+        for v in &self.p_ru {
+            v.store(g.i64()?, Ordering::Release);
+        }
+        self.faults.store(g.u64()?, Ordering::Release);
+        self.unseen.store(g.u32()?, Ordering::Release);
+        *self.cru.lock().unwrap_or_else(|e| e.into_inner()) = Ru::get(g)?;
+        Ok(())
+    }
+
     /// `p_stats->p_cru`.
     pub fn cru(&self) -> Ru {
         *self.cru.lock().unwrap_or_else(|e| e.into_inner())

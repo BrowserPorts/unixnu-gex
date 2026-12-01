@@ -38,6 +38,7 @@ pub mod disknode;
 pub mod pagedisk;
 pub mod tty;
 pub mod ttydev;
+pub mod ttyshare;
 pub mod km;
 pub mod cpumon;
 pub mod cred;

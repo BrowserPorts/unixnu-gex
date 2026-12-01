@@ -261,6 +261,27 @@ pub struct DnTimes {
 }
 
 impl DnTimes {
+    /// Its times and marks, for another process of the page to take up.
+    pub(crate) fn put(&self, p: &mut super::ipc::wire::Put) {
+        for (s, ns) in [self.atime, self.mtime, self.ctime] {
+            p.u64(s as u64);
+            p.u32(ns);
+        }
+        for b in [self.access, self.update, self.change] {
+            p.bool(b);
+        }
+    }
+
+    pub(crate) fn get(g: &mut super::ipc::wire::Get<'_>) -> Result<DnTimes, super::ipc::wire::Bad> {
+        let mut t = [(0i64, 0u32); 3];
+        for v in &mut t {
+            *v = (g.u64()? as i64, g.u32()?);
+        }
+        Ok(DnTimes { atime: t[0], mtime: t[1], ctime: t[2], access: g.bool()?, update: g.bool()?, change: g.bool()? })
+    }
+}
+
+impl DnTimes {
     /// `dev_add_node`'s: the second it was made.
     pub fn made_at(sec: i64) -> DnTimes {
         DnTimes { atime: (sec, 0), mtime: (sec, 0), ctime: (sec, 0), access: false, update: false, change: false }

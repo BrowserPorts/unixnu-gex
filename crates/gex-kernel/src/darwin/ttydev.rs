@@ -82,6 +82,35 @@ struct Dev {
 }
 
 static DEVS: Mutex<Option<HashMap<u32, Dev>>> = Mutex::new(None);
+/// The devices' records, for another process of the page to take up
+/// ([`super::ttyshare`]): each device's, by its number.
+pub(crate) fn devs_put(p: &mut super::ipc::wire::Put) {
+    let g = DEVS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut all: Vec<(u32, Dev)> = g.as_ref().map_or_else(Vec::new, |m| m.iter().map(|(&k, &d)| (k, d)).collect());
+    all.sort_unstable_by_key(|(k, _)| *k);
+    p.len(all.len());
+    for (k, d) in all {
+        p.u32(k);
+        p.u32(d.opens);
+        p.u64(d.vid);
+        d.times.put(p);
+        p.u64(d.ino);
+        p.bool(d.terminating);
+    }
+}
+
+/// The devices' records [`devs_put`] gave, in place of this process's.
+pub(crate) fn devs_get(g: &mut super::ipc::wire::Get<'_>) -> Result<(), super::ipc::wire::Bad> {
+    let mut m = HashMap::new();
+    for _ in 0..g.len()? {
+        let k = g.u32()?;
+        let d = Dev { opens: g.u32()?, vid: g.u64()?, times: super::devfs::DnTimes::get(g)?, ino: g.u64()?, terminating: g.bool()? };
+        m.insert(k, d);
+    }
+    *DEVS.lock().unwrap_or_else(|e| e.into_inner()) = Some(m);
+    Ok(())
+}
+
 /// A node's inode number and times: a boot node's own, else a new one's.
 fn made(dev: u32) -> (u64, super::devfs::DnTimes) {
     let minor = dev & 0x00ff_ffff;
@@ -101,6 +130,7 @@ fn made(dev: u32) -> (u64, super::devfs::DnTimes) {
 
 /// The record of device `dev`'s node, made with it.
 fn with_dev<R>(dev: u32, f: impl FnOnce(&mut Dev) -> R) -> R {
+    let _system = super::ttyshare::hold();
     let mut g = DEVS.lock().unwrap_or_else(|e| e.into_inner());
     let map = g.get_or_insert_with(HashMap::new);
     let d = map.entry(dev).or_insert_with(|| {
@@ -113,6 +143,7 @@ fn with_dev<R>(dev: u32, f: impl FnOnce(&mut Dev) -> R) -> R {
 /// Device `dev`'s record as it is, if its node has one: its opens (the
 /// vnode's use count), its `v_id`, and whether a revoke is reclaiming it.
 fn peek_dev(dev: u32) -> Option<(u32, u64, bool)> {
+    let _system = super::ttyshare::hold();
     let g = DEVS.lock().unwrap_or_else(|e| e.into_inner());
     g.as_ref()?.get(&dev).map(|d| (d.opens, d.vid, d.terminating))
 }
@@ -182,6 +213,7 @@ fn node_dev(dev: u32) -> u32 {
 /// A replica's node is made new with its slot: its record starts over.
 fn pts_node_made(minor: u32) {
     let dev = makedev(PTSD_MAJOR, minor);
+    let _system = super::ttyshare::hold();
     let mut g = DEVS.lock().unwrap_or_else(|e| e.into_inner());
     let map = g.get_or_insert_with(HashMap::new);
     let vid = map.get(&dev).map_or(1, |d| d.vid + 1);
@@ -1133,12 +1165,6 @@ impl Kernel {
     /// The device `/dev/console`'s calls go to now (`cn_dev`), reported
     /// when it is one the console cannot reach.
     fn darwin_cn_dev(&mut self) -> Result<(Drv, u32, Arc<TtyCell>), Errno> {
-        // The console's terminal, which another process of the page opened,
-        // is in its memory.
-        if let Some(h) = super::held::claim(super::held::Kind::Console, &[], self.pid) {
-            self.darwin_elsewhere("the console's terminal (/dev/console)", h);
-            return Err(Errno::ENXIO);
-        }
         match km::cn_dev() {
             Ok((km::Cn::Km, d, c)) => Ok((Drv::Km, d, c)),
             Ok((km::Cn::Pts, d, c)) => Ok((Drv::Pts, d, c)),
@@ -1422,6 +1448,27 @@ impl Kernel {
         }
         *dev.procs.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&self.procs));
         Ok(())
+    }
+
+    /// The wakeups owed to other processes' threads asleep on a terminal
+    /// ([`tty::take_remote_wakes`]), sent to their tasks, whose kernels wake
+    /// them; a process that has ended has none to wake.
+    pub(crate) fn darwin_tty_send_wakes(&mut self) {
+        // A wait taken here and now by another process (its close outside
+        // a call, its exit) is its thread's wait in its own memory.
+        for pid in tty::take_remote_sync_wakes() {
+            self.darwin_unimplemented(format!("the wakeup of a wait process {pid} of the page took here and now on a terminal (a close outside a call, an exit): it waits in that process's memory, which this one cannot reach, until its deadline"));
+        }
+        let owed = tty::take_remote_wakes();
+        if owed.is_empty() {
+            return;
+        }
+        let ipc = self.ipc();
+        for (pid, tid) in owed {
+            if let Some(task) = ipc.task_of_pid(pid) {
+                ipc.remote(task, super::ipc::Remote::Wake(tid));
+            }
+        }
     }
 
     /// Queue the thread on the terminal's channel and wait: the call goes

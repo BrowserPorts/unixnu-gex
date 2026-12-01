@@ -28,8 +28,15 @@ pub const KMIOCSIZE: u64 = 0x4008_6b0b;
 /// `km_tty[0]`, which `kminit` makes at boot with `t_dev` makedev(12, 0).
 static KM_TTY: OnceLock<Arc<TtyCell>> = OnceLock::new();
 
+/// `km_tty[0]`, if made yet here, inside the hold of the system's
+/// terminals ([`super::ttyshare`]).
+pub(crate) fn km_made() -> Option<Arc<TtyCell>> {
+    KM_TTY.get().cloned()
+}
+
 /// `km_tty[0]`.
 pub fn km_tty() -> Arc<TtyCell> {
+    let _system = super::ttyshare::hold();
     Arc::clone(KM_TTY.get_or_init(|| {
         let tp = TtyCell::new();
         tp.lock().dev = makedev(KM_MAJOR, 0);

@@ -197,8 +197,14 @@ impl Kernel {
     pub fn darwin_thread_calls(&mut self, m: &mut GuestMem<'_>) -> Option<Instant> {
         // The thread-call thread is runnable while it runs them.
         self.procs.sched.callout(true);
-        let out = self.darwin_thread_calls_body(m);
+        let out = {
+            let _call = crate::darwin::ttyshare::Call::enter();
+            self.darwin_thread_calls_body(m)
+        };
         self.procs.sched.callout(false);
+        // The wakeups they gave other processes' threads asleep on a
+        // terminal.
+        self.darwin_tty_send_wakes();
         self.darwin_ipc_leave();
         // What they mapped (a workqueue thread's stack) is in force for
         // every thread now.

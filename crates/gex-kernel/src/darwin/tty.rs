@@ -436,6 +436,59 @@ struct Sleeper {
 enum Wake {
     Thread(Waker),
     Sync(Arc<SyncWake>),
+    /// A thread of another process of the page, which took the terminal up
+    /// and gave it back asleep: its wakeup goes to it through its task's
+    /// mailbox ([`take_remote_wakes`]).
+    Remote { pid: i32, tid: i32 },
+    /// A wait taken here and now ([`SyncWake`]) by another process of the
+    /// page, by its id there ([`sync_id`]).
+    RemoteSync { pid: i32, id: u64 },
+}
+
+/// The waits taken here and now in this process, by id: what a sleeper of
+/// one names when its terminal goes to another process and comes back.
+static SYNC_WAKES: Mutex<Option<std::collections::HashMap<u64, Arc<SyncWake>>>> = Mutex::new(None);
+
+/// A wait taken here and now's id in this process.
+fn sync_id(w: &Arc<SyncWake>) -> u64 {
+    Arc::as_ptr(w) as usize as u64
+}
+
+/// This process's wait taken here and now of id `id`, while it waits.
+pub fn sync_wake_of(id: u64) -> Option<Arc<SyncWake>> {
+    SYNC_WAKES.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&id).cloned())
+}
+
+/// The wakeups of other processes' waits taken here and now, owed: each
+/// one's process.
+static REMOTE_SYNC_WAKES: Mutex<Vec<i32>> = Mutex::new(Vec::new());
+
+/// The processes whose waits taken here and now were woken here, taken.
+pub fn take_remote_sync_wakes() -> Vec<i32> {
+    std::mem::take(&mut *REMOTE_SYNC_WAKES.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+/// The wakeups of other processes' threads asleep on a terminal, owed:
+/// each one's process and thread, for the call that woke them to send.
+static REMOTE_WAKES: Mutex<Vec<(i32, i32)>> = Mutex::new(Vec::new());
+
+/// The wakeups owed to other processes' threads ([`Wake::Remote`]),
+/// taken.
+pub fn take_remote_wakes() -> Vec<(i32, i32)> {
+    std::mem::take(&mut *REMOTE_WAKES.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+/// What a terminal's state names that only the process taking it up has
+/// ([`Tty::get`]): the session of a number and serial, and its own waker
+/// of one of its threads.
+pub trait TakeUp {
+    fn session(&mut self, sid: i32, serial: u64) -> Arc<Session>;
+    /// This process's waker of its thread `tid`, or none for a thread of
+    /// another process.
+    fn waker(&mut self, pid: i32, tid: i32) -> Option<Waker>;
+    /// This process's wait taken here and now of id `id`, or none for
+    /// another process's.
+    fn sync_waker(&mut self, pid: i32, id: u64) -> Option<Arc<SyncWake>>;
 }
 
 /// A wait taken here and now on a terminal's channel.
@@ -589,23 +642,36 @@ static CONSTTY: Mutex<Option<Arc<TtyCell>>> = Mutex::new(None);
 
 /// `copy_constty`.
 pub fn copy_constty() -> Option<Arc<TtyCell>> {
-    CONSTTY.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    let _system = super::ttyshare::hold();
+    // (its lock let go before the hold, whose give-back reads it)
+    let g = CONSTTY.lock().unwrap_or_else(|e| e.into_inner());
+    g.clone()
 }
 
 /// `set_constty`.
 pub fn set_constty(tp: Option<Arc<TtyCell>>) {
-    // The console's, of which this process's is a copy in the page.
-    super::held::touch_mine(super::held::Kind::Console, &[]);
+    let _system = super::ttyshare::hold();
     *CONSTTY.lock().unwrap_or_else(|e| e.into_inner()) = tp;
 }
 
 /// A closing terminal is the console's no more (`set_constty(NULL)` when
 /// `copy_constty() == tp`).
 pub fn clear_constty_if(me: &Arc<TtyCell>) {
+    let _system = super::ttyshare::hold();
     let mut g = CONSTTY.lock().unwrap_or_else(|e| e.into_inner());
     if g.as_ref().is_some_and(|c| Arc::ptr_eq(c, me)) {
         *g = None;
     }
+}
+
+/// `constty` as the system's terminals have it ([`super::ttyshare`]),
+/// inside their hold.
+pub(crate) fn constty_raw() -> Option<Arc<TtyCell>> {
+    CONSTTY.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+pub(crate) fn set_constty_raw(tp: Option<Arc<TtyCell>>) {
+    *CONSTTY.lock().unwrap_or_else(|e| e.into_inner()) = tp;
 }
 
 /// `struct tty`.
@@ -696,6 +762,9 @@ impl std::fmt::Debug for TtyCell {
 pub struct TtyGuard<'a> {
     g: MutexGuard<'a, Tty>,
     cell: &'a TtyCell,
+    /// In the page, the hold of the system's terminals it was locked in
+    /// ([`super::ttyshare`]): let go after the terminal's lock.
+    _hold: super::ttyshare::Hold,
 }
 
 impl std::ops::Deref for TtyGuard<'_> {
@@ -727,9 +796,55 @@ impl TtyCell {
         Arc::new(TtyCell { tty: Mutex::new(tp), state: std::sync::atomic::AtomicU32::new(0) })
     }
 
-    /// `tty_lock`.
+    /// `tty_lock`: in the page, inside a hold of the system's terminals.
     pub fn lock(&self) -> TtyGuard<'_> {
-        TtyGuard { g: self.tty.lock().unwrap_or_else(|e| e.into_inner()), cell: self }
+        let hold = super::ttyshare::hold();
+        TtyGuard { g: self.tty.lock().unwrap_or_else(|e| e.into_inner()), cell: self, _hold: hold }
+    }
+
+    /// Its state, for another process of the page to take up: from now on
+    /// its queues are the system's, which no process's copy frees. Inside
+    /// the hold, its lock not held by this thread.
+    /// `me`: this process, whose waits taken here and now its sleepers name.
+    pub(crate) fn put_state(&self, p: &mut super::ipc::wire::Put, me: i32) {
+        let mut t = self.tty.lock().unwrap_or_else(|e| e.into_inner());
+        t.rsel.disown();
+        t.wsel.disown();
+        if let Some(pti) = &mut t.pti {
+            pti.selr.disown();
+            pti.selw.disown();
+        }
+        t.put(p, me)
+    }
+
+    /// The terminal is gone from the system (its pty slot freed): the
+    /// queues the system kept for it are freed with it (those this copy
+    /// still owns go as it drops).
+    pub(crate) fn free_system_queues(&self) {
+        let t = self.tty.lock().unwrap_or_else(|e| e.into_inner());
+        let mut ids = vec![&t.rsel, &t.wsel];
+        if let Some(p) = &t.pti {
+            ids.push(&p.selr);
+            ids.push(&p.selw);
+        }
+        for q in ids {
+            if q.is_shared() {
+                crate::wait::free_id(q.id());
+            }
+        }
+    }
+
+    /// The system's state of it taken up in place of this process's.
+    pub(crate) fn set_state(&self, t: Tty) {
+        let st = t.state;
+        *self.tty.lock().unwrap_or_else(|e| e.into_inner()) = t;
+        self.state.store(st, Ordering::Release);
+    }
+
+    /// A terminal another process of the page made, as the system has it.
+    pub(crate) fn of_state(t: Tty) -> Arc<TtyCell> {
+        let st = t.state;
+        Arc::new(TtyCell { tty: Mutex::new(t), state: std::sync::atomic::AtomicU32::new(st) })
     }
 
     /// `t_state`, read without the lock.
@@ -815,8 +930,10 @@ impl Tty {
         self.enqueue_waker(req, Wake::Thread(waker), via)
     }
 
-    /// [`Self::enqueue`] for a wait taken here and now.
+    /// [`Self::enqueue`] for a wait taken here and now: known by its id in
+    /// this process while it waits ([`sync_wake_of`]).
     pub fn enqueue_sync(&mut self, req: &SleepReq, w: Arc<SyncWake>) -> u64 {
+        SYNC_WAKES.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(sync_id(&w), Arc::clone(&w));
         self.enqueue_waker(req, Wake::Sync(w), None)
     }
 
@@ -840,6 +957,13 @@ impl Tty {
     /// Take a thread whose sleep ended some other way off its channel.
     /// A sleeper in a vnode that goes leaves it, its iocount with it.
     pub fn unsleep(&mut self, token: u64) {
+        for s in self.sleepers.iter().filter(|s| s.token == token) {
+            if let Wake::Sync(w) = &s.waker {
+                if let Some(m) = SYNC_WAKES.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+                    m.remove(&sync_id(w));
+                }
+            }
+        }
         let asleep = self.sleepers.iter().any(|s| s.token == token && s.via.is_some());
         self.sleepers.retain(|s| s.token != token);
         let woken = self.woken.remove(&token).is_some();
@@ -958,7 +1082,14 @@ impl Tty {
         }
         match &s.waker {
             Wake::Thread(w) => wake(w),
-            Wake::Sync(w) => w.wake(),
+            Wake::Sync(w) => {
+                if let Some(m) = SYNC_WAKES.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+                    m.remove(&sync_id(w));
+                }
+                w.wake()
+            }
+            Wake::Remote { pid, tid } => REMOTE_WAKES.lock().unwrap_or_else(|e| e.into_inner()).push((*pid, *tid)),
+            Wake::RemoteSync { pid, .. } => REMOTE_SYNC_WAKES.lock().unwrap_or_else(|e| e.into_inner()).push(*pid),
         }
     }
 
@@ -3114,4 +3245,292 @@ fn ttcompatspeedtab(speed: u64) -> u32 {
         }
     }
     1
+}
+
+/// A terminal's state as another process of the page takes it up
+/// (the system's terminals lent whole), its lock held.
+impl Tty {
+    /// Its state; a sleeper taken here and now goes by its id in this
+    /// process (`me`), to be woken here when its terminal comes back.
+    pub(crate) fn put(&self, p: &mut super::ipc::wire::Put, me: i32) {
+        let vnode = |p: &mut super::ipc::wire::Put, v: Vnode| {
+            p.u32(v.0);
+            p.u64(v.1);
+        };
+        for (q, cc) in [(&self.rawq, self.rawcc), (&self.canq, self.cancc), (&self.outq, self.outcc)] {
+            q.put(p);
+            p.u64(cc as u64);
+        }
+        p.i32(self.line);
+        p.u32(self.dev);
+        p.u32(self.state);
+        p.i32(self.flags);
+        p.i32(self.timeout);
+        p.opt(self.pgrp, |p, g| {
+            p.i32(g.id);
+            p.u64(g.serial);
+        });
+        p.opt(self.session.as_ref(), |p, s| {
+            p.i32(s.sid);
+            p.u64(s.serial);
+        });
+        for q in [&self.rsel, &self.wsel] {
+            p.u32(q.id());
+            p.u64(q.wakes());
+        }
+        p.u64(self.rsel_revokes);
+        p.u64(self.wsel_revokes);
+        put_termios(p, &self.termios);
+        for v in [self.winsize.row, self.winsize.col, self.winsize.xpixel, self.winsize.ypixel] {
+            p.u32(u32::from(v));
+        }
+        p.u8(self.oproc as u8);
+        for v in [self.column, self.rocount, self.rocol, self.hiwat, self.lowat, self.gen] {
+            p.i32(v);
+        }
+        p.opt(self.pti.as_ref(), |p, t| t.put(p));
+        p.len(self.sleepers.len());
+        for s in &self.sleepers {
+            p.u8(s.chan as u8);
+            p.u64(s.token);
+            p.opt(s.via, vnode);
+            match &s.waker {
+                Wake::Thread(w) => {
+                    p.u8(0);
+                    p.i32(w.pid);
+                    p.u64(w.tid as u32 as u64);
+                }
+                Wake::Remote { pid, tid } => {
+                    p.u8(0);
+                    p.i32(*pid);
+                    p.u64(*tid as u32 as u64);
+                }
+                Wake::Sync(w) => {
+                    p.u8(1);
+                    p.i32(me);
+                    p.u64(sync_id(w));
+                }
+                Wake::RemoteSync { pid, id } => {
+                    p.u8(1);
+                    p.i32(*pid);
+                    p.u64(*id);
+                }
+            }
+        }
+        p.u64(self.next_token);
+        let mut io: Vec<(Vnode, u32)> = self.vnode_io.iter().map(|(&v, &n)| (v, n)).collect();
+        io.sort_unstable();
+        p.len(io.len());
+        for (v, n) in io {
+            vnode(p, v);
+            p.u32(n);
+        }
+        let mut woken: Vec<(u64, Vnode)> = self.woken.iter().map(|(&t, &v)| (t, v)).collect();
+        woken.sort_unstable();
+        p.len(woken.len());
+        for (t, v) in woken {
+            p.u64(t);
+            vnode(p, v);
+        }
+        p.u32(self.draining);
+        p.len(self.reclaiming.len());
+        for &v in &self.reclaiming {
+            vnode(p, v);
+        }
+        for w in self.wakes {
+            p.u64(w);
+        }
+    }
+
+    /// A state [`Self::put`] gave, taken up here: its queues the system's
+    /// (this copy frees none), its sessions and this process's sleepers'
+    /// wakers as `here` has them, other processes' sleepers woken through
+    /// their tasks.
+    pub(crate) fn get(g: &mut super::ipc::wire::Get<'_>, here: &mut dyn TakeUp) -> Result<Tty, super::ipc::wire::Bad> {
+        let vnode = |g: &mut super::ipc::wire::Get<'_>| -> Result<Vnode, super::ipc::wire::Bad> { Ok((g.u32()?, g.u64()?)) };
+        let (rawq, rawcc) = (Clist::get(g)?, g.u64()? as i64);
+        let (canq, cancc) = (Clist::get(g)?, g.u64()? as i64);
+        let (outq, outcc) = (Clist::get(g)?, g.u64()? as i64);
+        let (line, dev, state, flags, timeout) = (g.i32()?, g.u32()?, g.u32()?, g.i32()?, g.i32()?);
+        let pgrp = g.opt(|g| Ok(Pgrp { id: g.i32()?, serial: g.u64()? }))?;
+        let session = g.opt(|g| Ok((g.i32()?, g.u64()?)))?.map(|(sid, serial)| here.session(sid, serial));
+        let rsel = crate::wait::Queue::shared(g.u32()?, g.u64()?);
+        let wsel = crate::wait::Queue::shared(g.u32()?, g.u64()?);
+        let (rsel_revokes, wsel_revokes) = (g.u64()?, g.u64()?);
+        let termios = get_termios(g)?;
+        let mut w = [0u16; 4];
+        for v in &mut w {
+            *v = u16::try_from(g.u32()?).map_err(|_| g.bad("a terminal's size"))?;
+        }
+        let winsize = Winsize { row: w[0], col: w[1], xpixel: w[2], ypixel: w[3] };
+        let oproc = match g.u8()? {
+            0 => Oproc::None,
+            1 => Oproc::Ptsstart,
+            2 => Oproc::Kmstart,
+            _ => return Err(g.bad("a terminal's t_oproc")),
+        };
+        let (column, rocount, rocol, hiwat, lowat, gen) = (g.i32()?, g.i32()?, g.i32()?, g.i32()?, g.i32()?, g.i32()?);
+        let pti = g.opt(super::ptmx::Pti::get)?;
+        let n = g.len()?;
+        let mut sleepers = Vec::with_capacity(n);
+        for _ in 0..n {
+            let chan = chan_of(g.u8()?).ok_or_else(|| g.bad("a sleeper's channel"))?;
+            let (token, via, kind, pid, who) = (g.u64()?, g.opt(vnode)?, g.u8()?, g.i32()?, g.u64()?);
+            let waker = match kind {
+                0 => {
+                    let tid = who as u32 as i32;
+                    match here.waker(pid, tid) {
+                        Some(w) => Wake::Thread(w),
+                        None => Wake::Remote { pid, tid },
+                    }
+                }
+                1 => match here.sync_waker(pid, who) {
+                    Some(w) => Wake::Sync(w),
+                    None => Wake::RemoteSync { pid, id: who },
+                },
+                _ => return Err(g.bad("a sleeper's waker")),
+            };
+            sleepers.push(Sleeper { chan, token, waker, via });
+        }
+        let next_token = g.u64()?;
+        let mut vnode_io = std::collections::HashMap::new();
+        for _ in 0..g.len()? {
+            let v = vnode(g)?;
+            vnode_io.insert(v, g.u32()?);
+        }
+        let mut woken = std::collections::HashMap::new();
+        for _ in 0..g.len()? {
+            let t = g.u64()?;
+            woken.insert(t, vnode(g)?);
+        }
+        let draining = g.u32()?;
+        let mut reclaiming = Vec::new();
+        for _ in 0..g.len()? {
+            reclaiming.push(vnode(g)?);
+        }
+        let mut wakes = [0u64; CHANS];
+        for w in &mut wakes {
+            *w = g.u64()?;
+        }
+        Ok(Tty { rawq, rawcc, canq, cancc, outq, outcc, line, dev, state, flags, timeout, pgrp, session, rsel, wsel, rsel_revokes, wsel_revokes, termios, winsize, oproc, column, rocount, rocol, hiwat, lowat, gen, pti, sleepers, next_token, vnode_io, woken, draining, reclaiming, wakes })
+    }
+}
+
+/// The channel numbered `n` (in [`Chan`]'s order).
+fn chan_of(n: u8) -> Option<Chan> {
+    use Chan::*;
+    [CarrOn, HupOrInput, OComplete, OLowat, PtcRead, PtcWrite, Ttread, Drain, Reclaim].get(usize::from(n)).copied()
+}
+
+fn put_termios(p: &mut super::ipc::wire::Put, t: &Termios) {
+    for v in [t.iflag, t.oflag, t.cflag, t.lflag, t.ispeed, t.ospeed] {
+        p.u64(v);
+    }
+    p.bytes(&t.cc);
+}
+
+fn get_termios(g: &mut super::ipc::wire::Get<'_>) -> Result<Termios, super::ipc::wire::Bad> {
+    let (iflag, oflag, cflag, lflag, ispeed, ospeed) = (g.u64()?, g.u64()?, g.u64()?, g.u64()?, g.u64()?, g.u64()?);
+    let cc: [u8; cc::NCCS] = g.bytes()?.try_into().map_err(|_| g.bad("a terminal's control characters"))?;
+    Ok(Termios { iflag, oflag, cflag, lflag, cc, ispeed, ospeed })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What a take-up here has: the sessions asked for, by number and
+    /// serial, and no thread of its own asleep.
+    struct Elsewhere(Vec<(i32, u64)>);
+
+    impl TakeUp for Elsewhere {
+        fn session(&mut self, sid: i32, serial: u64) -> Arc<Session> {
+            self.0.push((sid, serial));
+            Session::new(sid, None)
+        }
+        fn waker(&mut self, _pid: i32, _tid: i32) -> Option<Waker> {
+            None
+        }
+        fn sync_waker(&mut self, _pid: i32, _id: u64) -> Option<Arc<SyncWake>> {
+            None
+        }
+    }
+
+    /// A terminal's state goes to another process whole: its lists, its
+    /// settings, its group and session, its queues' numbers, and its
+    /// sleepers, which wake there through their tasks.
+    #[test]
+    fn a_terminal_goes_through_the_bytes() {
+        let mut t = Tty::new();
+        t.dev = 0x0c00_0000;
+        t.rawq.b_to_q(b"ls\n");
+        t.rawcc = 3;
+        t.outq.b_to_q(b"$ ");
+        t.termios.lflag = lflag::ICANON | lflag::ECHO;
+        t.termios.cc[0] = 4;
+        t.winsize = Winsize { row: 24, col: 80, xpixel: 0, ypixel: 0 };
+        t.pgrp = Some(Pgrp { id: 7, serial: 3 });
+        let s = Session::new(7, Some(7));
+        t.session = Some(Arc::clone(&s));
+        t.oproc = Oproc::Kmstart;
+        t.sleepers.push(Sleeper { chan: Chan::HupOrInput, token: 5, waker: Wake::Remote { pid: 9, tid: 9 }, via: Some((0x0c00_0000, 1)) });
+        t.vnode_io.insert((0x0c00_0000, 1), 2);
+        t.wakes[Chan::OLowat as usize] = 4;
+        let mut p = super::super::ipc::wire::Put(Vec::new());
+        t.put(&mut p, 1);
+        let mut here = Elsewhere(Vec::new());
+        let g = &mut super::super::ipc::wire::Get::new(&p.0);
+        let mut u = Tty::get(g, &mut here).unwrap();
+        assert!(g.done());
+        assert_eq!(here.0, vec![(7, s.serial)]);
+        let mut b = [0u8; 8];
+        assert_eq!(u.rawq.q_to_b(&mut b), 3);
+        assert_eq!(&b[..3], b"ls\n");
+        assert_eq!((u.rawcc, u.outq.len(), u.dev), (3, 2, 0x0c00_0000));
+        assert_eq!((u.termios, u.winsize, u.pgrp, u.oproc), (t.termios, t.winsize, t.pgrp, Oproc::Kmstart));
+        assert_eq!((u.rsel.id(), u.wsel.id()), (t.rsel.id(), t.wsel.id()));
+        assert_eq!(u.vnode_io.get(&(0x0c00_0000, 1)), Some(&2));
+        assert_eq!(u.wake_seq(Chan::OLowat), 4);
+        // Its sleeper is another process's: its wakeup is owed to it.
+        take_remote_wakes();
+        u.wakeup(Chan::HupOrInput);
+        assert_eq!(take_remote_wakes(), vec![(9, 9)]);
+        assert_eq!(u.woken.get(&5), Some(&(0x0c00_0000, 1)));
+    }
+
+    /// A wait taken here and now goes with its terminal by its id here: back
+    /// in this process it is woken here; in another, its wakeup is owed to
+    /// its process.
+    #[test]
+    fn a_wait_taken_here_and_now_goes_by_its_id() {
+        let mut t = Tty::new();
+        let w = Arc::new(SyncWake::default());
+        let req = t.sleep_req(Chan::OComplete, 0, false);
+        t.enqueue_sync(&req, Arc::clone(&w));
+        let mut p = super::super::ipc::wire::Put(Vec::new());
+        t.put(&mut p, 4);
+        struct Back(u64);
+        impl TakeUp for Back {
+            fn session(&mut self, sid: i32, _serial: u64) -> Arc<Session> {
+                Session::new(sid, None)
+            }
+            fn waker(&mut self, _pid: i32, _tid: i32) -> Option<Waker> {
+                None
+            }
+            fn sync_waker(&mut self, pid: i32, id: u64) -> Option<Arc<SyncWake>> {
+                self.0 = id;
+                (pid == 4).then(|| sync_wake_of(id)).flatten()
+            }
+        }
+        let mut here = Back(0);
+        let mut u = Tty::get(&mut super::super::ipc::wire::Get::new(&p.0), &mut here).unwrap();
+        assert_eq!(here.0, sync_id(&w));
+        u.wakeup(Chan::OComplete);
+        assert!(w.wait(Some(crate::darwin::time::Instant::now())));
+        let mut elsewhere = Elsewhere(Vec::new());
+        let mut v = Tty::get(&mut super::super::ipc::wire::Get::new(&p.0), &mut elsewhere).unwrap();
+        take_remote_sync_wakes();
+        v.wakeup(Chan::OComplete);
+        assert_eq!(take_remote_sync_wakes(), vec![4]);
+    }
 }

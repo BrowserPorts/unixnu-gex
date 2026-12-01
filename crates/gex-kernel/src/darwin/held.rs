@@ -34,14 +34,6 @@ pub enum Kind {
     ShmName = 1,
     /// A POSIX named semaphore's name ([`super::psem`]), until unlinked.
     PsemName = 2,
-    /// A ptmx replica's minor ([`super::ptmx`]), while it is allocated.
-    PtyUnit = 6,
-    /// A BSD pty's terminal, keyed by its slot, once made (it is never
-    /// freed).
-    BsdPty = 7,
-    /// The console's terminal, keyed by nothing: the process that opened
-    /// it.
-    Console = 8,
     /// A filesystem freeze ([`super::fsfreeze`]), keyed by nothing.
     Freeze = 11,
     /// lo0's inet6 addresses ([`super::inet6`]), keyed by nothing: the
@@ -69,9 +61,6 @@ impl Kind {
             0 => Kind::Process,
             1 => Kind::ShmName,
             2 => Kind::PsemName,
-            6 => Kind::PtyUnit,
-            7 => Kind::BsdPty,
-            8 => Kind::Console,
             11 => Kind::Freeze,
             12 => Kind::Lo0Inet6,
             14 => Kind::Shutdown,
@@ -92,7 +81,7 @@ impl Kind {
     fn ends(self) -> End {
         match self {
             Kind::Process => End::Reap,
-            Kind::PtyUnit | Kind::FileLocks => End::Exit,
+            Kind::FileLocks => End::Exit,
             _ => End::Never,
         }
     }
@@ -132,24 +121,6 @@ pub(crate) fn me() -> i32 {
     ME.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// [`elsewhere`] for this instance's process, noted (reported when the
-/// call ends) as `what`: whether another process holds it.
-pub(crate) fn noted_elsewhere(kind: Kind, key: &[u8], what: impl FnOnce() -> String) -> bool {
-    let me = me();
-    let Some(h) = (if me > 0 { elsewhere(kind, key, me) } else { None }) else { return false };
-    note(what(), h);
-    true
-}
-
-/// [`claim`] for this instance's process, noted as `what` when another
-/// holds it: whether another does.
-pub(crate) fn noted_claim(kind: Kind, key: &[u8], what: impl FnOnce() -> String) -> bool {
-    let me = me();
-    let Some(h) = (if me > 0 { claim(kind, key, me) } else { None }) else { return false };
-    note(what(), h);
-    true
-}
-
 /// [`touch`] for this instance's process: what another process changed of
 /// it is now changed by several.
 pub(crate) fn touch_mine(kind: Kind, key: &[u8]) {
@@ -157,19 +128,6 @@ pub(crate) fn touch_mine(kind: Kind, key: &[u8]) {
     if me > 0 {
         touch(kind, key, me);
     }
-}
-
-/// [`let_go`] for this instance's process.
-pub(crate) fn let_go_mine(kind: Kind, key: &[u8]) {
-    let me = me();
-    if me > 0 {
-        let_go(kind, key, me);
-    }
-}
-
-fn note(what: String, h: i32) {
-    let who = if h == SEVERAL { "other processes of the page".to_string() } else { format!("process {h} of the page") };
-    super::note_unimplemented(format!("{what}, which {who} holds: in the page each process has its own copy of it, not the system's"));
 }
 
 fn request(kind: Kind, pid: i32, key: &[u8]) -> Vec<u8> {

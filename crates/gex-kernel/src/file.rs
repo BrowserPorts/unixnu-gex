@@ -62,6 +62,9 @@ pub struct OpenFile {
     /// write count holds ([`crate::darwin::pagecache::open_writer`]),
     /// until its last descriptor closes.
     darwin_writer: std::sync::atomic::AtomicBool,
+    /// A Darwin system's file's use of its vnode (`vn_open`'s `vnode_ref`,
+    /// [`crate::darwin::vnuse`]), from its first hold to its last close.
+    darwin_vnuse: Mutex<Option<crate::darwin::vnuse::VnUse>>,
     /// How many mounts the Darwin mount list had when this was opened: the
     /// mount its vnode is on is among them (`crate::darwin::kern::mount_of_seen`),
     /// not one mounted on its path since.
@@ -165,6 +168,22 @@ impl OpenFile {
     pub fn fg_retain(&self) {
         if self.fg_count.fetch_add(1, Ordering::AcqRel) == 0 {
             self.note_writer();
+            self.note_use();
+        }
+    }
+
+    /// A Darwin system's file (not a stream) taking its first hold: its
+    /// vnode's use, which its last close lets go.
+    fn note_use(&self) {
+        if !crate::darwin::pagecache::on() || self.handle.is_stream() {
+            return;
+        }
+        let mut u = self.darwin_vnuse.lock().unwrap_or_else(|e| e.into_inner());
+        if u.is_some() {
+            return;
+        }
+        if let Ok(md) = self.handle.metadata() {
+            *u = Some(crate::darwin::vnuse::VnUse::new((crate::darwin::kern::mount_of_file(self).fsid, md.ino)));
         }
     }
 
@@ -224,6 +243,9 @@ impl OpenFile {
             }
         }
         self.handle.vn_close();
+        // vn_close's vnode_rele.
+        let used = self.darwin_vnuse.lock().unwrap_or_else(|e| e.into_inner()).take();
+        drop(used);
     }
 
     /// `fg_count`.
@@ -283,6 +305,7 @@ impl OpenFile {
             darwin_closed: std::sync::atomic::AtomicBool::new(false),
             darwin_so_draining: std::sync::atomic::AtomicBool::new(false),
             darwin_writer: std::sync::atomic::AtomicBool::new(false),
+            darwin_vnuse: Mutex::new(None),
             darwin_mounts_seen: crate::darwin::kern::mount_count(),
         })
     }
@@ -319,6 +342,7 @@ impl OpenFile {
             darwin_closed: std::sync::atomic::AtomicBool::new(false),
             darwin_so_draining: std::sync::atomic::AtomicBool::new(false),
             darwin_writer: std::sync::atomic::AtomicBool::new(false),
+            darwin_vnuse: Mutex::new(None),
             darwin_mounts_seen: crate::darwin::kern::mount_count(),
         })
     }

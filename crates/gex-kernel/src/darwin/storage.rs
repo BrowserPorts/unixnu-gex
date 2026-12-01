@@ -303,6 +303,11 @@ pub fn media_bsd_name(m: Media) -> String {
     }
 }
 
+/// A medium's minor (its place in the media's order).
+pub fn minor_of(m: Media) -> Option<u32> {
+    media_order().into_iter().zip(0..).find(|&(x, _)| x == m).map(|(_, n)| n)
+}
+
 /// The medium a BSD name is of, with its minor.
 pub fn media_by_name(name: &str) -> Option<(Media, u32)> {
     media_order().into_iter().zip(0..).find(|&(m, _)| media_bsd_name(m) == name)

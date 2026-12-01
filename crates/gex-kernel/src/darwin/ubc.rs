@@ -61,11 +61,15 @@ pub struct Vnode {
     /// The size a change in progress gives the file, held across the
     /// change and across a fault's mapping of a page past the end.
     resizing: Mutex<Option<u64>>,
+    /// `ubc_map`'s use of the vnode (`vnode_ref`), for as long as a mapping
+    /// keeps its object ([`super::vnuse`]).
+    _use: Option<super::vnuse::VnUse>,
 }
 
 impl Vnode {
     fn new(key: FileKey, file: &Arc<OpenFile>) -> Vnode {
-        Vnode { key, file: Mutex::new(Arc::clone(file)), resizing: Mutex::new(None) }
+        let used = file.handle.metadata().ok().map(|md| super::vnuse::VnUse::new((super::kern::mount_of_file(file).fsid, md.ino)));
+        Vnode { key, file: Mutex::new(Arc::clone(file)), resizing: Mutex::new(None), _use: used }
     }
 
     fn file(&self) -> Arc<OpenFile> {

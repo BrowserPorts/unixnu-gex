@@ -538,6 +538,11 @@ impl Kernel {
             }
         };
         self.dtask.textoff = l.file_start as i64;
+        // p_textvp: the image's vnode, in use while the process runs it
+        // (the one it ran before let go).
+        let canonical = self.vfs.canonical(&self.vfs.absolute(l.exe_path));
+        let ino = self.vfs.metadata(&canonical)?.ino;
+        self.dtask.textvp = Some(super::vnuse::VnUse::new((super::kern::mount_of(&canonical).fsid, ino)));
         // p_uuid, p_cputype and p_cpusubtype: the image's.
         self.dtask.uuid = lr.uuid;
         self.dtask.cputype = lr.cputype;

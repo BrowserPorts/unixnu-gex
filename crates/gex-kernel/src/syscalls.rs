@@ -3566,13 +3566,16 @@ struct CwdAt {
     /// The filesystem's count of its own renames (gex's, through that
     /// mount) when `path` was last found ([`FsCwd::get_call`]).
     own: Option<u64>,
+    /// A Darwin system's directory's vnode use (`fd_cdir`'s `vnode_ref`,
+    /// [`crate::darwin::vnuse`]), shared by the copies of this one.
+    vnuse: Option<Arc<crate::darwin::vnuse::VnUse>>,
 }
 
 impl FsCwd {
     /// At `cwd`, held by name only (until a `chdir` opens it).
     pub fn new(cwd: String) -> FsCwd {
         FsCwd {
-            at: std::sync::Mutex::new(CwdAt { opened: cwd.clone(), path: cwd, dir: None, epoch: None, moves: None, own: None }),
+            at: std::sync::Mutex::new(CwdAt { opened: cwd.clone(), path: cwd, dir: None, epoch: None, moves: None, own: None, vnuse: None }),
             umask: std::sync::atomic::AtomicU32::new(0o022),
         }
     }
@@ -3655,10 +3658,17 @@ impl FsCwd {
     /// Now at `path`, held through `dir` when the filesystem gave one that
     /// follows its directory.
     pub fn set(&self, path: String, dir: Option<Arc<dyn crate::vfs::FileHandle>>) {
+        self.set_used(path, dir, None);
+    }
+
+    /// [`FsCwd::set`], with a Darwin system's use of the directory's vnode
+    /// (the one it had let go).
+    pub fn set_used(&self, path: String, dir: Option<Arc<dyn crate::vfs::FileHandle>>, used: Option<crate::darwin::vnuse::VnUse>) {
         // Its path checked on first use: a rename between the open and now
         // is seen then.
         let dir = dir.filter(|d| d.moved().is_some());
-        *self.lock() = CwdAt { opened: path.clone(), path, dir, epoch: None, moves: None, own: None };
+        let old = std::mem::replace(&mut *self.lock(), CwdAt { opened: path.clone(), path, dir, epoch: None, moves: None, own: None, vnuse: used.map(Arc::new) });
+        drop(old);
     }
 
     pub fn umask(&self) -> u32 {
@@ -4513,7 +4523,9 @@ impl PathIo<'_> {
             return Err(Errno::ENOTDIR);
         }
         let dir = dir.or_else(|| self.ns.open(&abs, oflags::O_RDONLY | oflags::O_DIRECTORY, 0).ok());
-        self.fs.set(abs, dir);
+        // A Darwin system's directory: its vnode's use (`fd_cdir`'s).
+        let used = (self.darwin && crate::darwin::pagecache::on()).then(|| crate::darwin::vnuse::VnUse::new((crate::darwin::kern::mount_of(&self.ns.canonical(&abs)).fsid, md.ino)));
+        self.fs.set_used(abs, dir, used);
         Ok(0)
     }
 
@@ -11408,7 +11420,14 @@ impl Kernel {
         self.vfs.set_cwd(path)?;
         let abs = self.vfs.cwd.clone();
         let dir = self.vfs.open(&abs, oflags::O_RDONLY | oflags::O_DIRECTORY, 0).ok();
-        self.proc_fs.set(abs, dir);
+        // A Darwin system's directory: its vnode's use (`fd_cdir`'s).
+        let used = if self.darwin && crate::darwin::pagecache::on() {
+            let ino = self.vfs.metadata(&abs)?.ino;
+            Some(crate::darwin::vnuse::VnUse::new((crate::darwin::kern::mount_of(&self.vfs.canonical(&abs)).fsid, ino)))
+        } else {
+            None
+        };
+        self.proc_fs.set_used(abs, dir, used);
         Ok(())
     }
 

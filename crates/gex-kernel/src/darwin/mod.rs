@@ -39,6 +39,8 @@ pub mod pagedisk;
 pub mod tty;
 pub mod ttydev;
 pub mod ttyshare;
+pub mod unmount;
+pub mod vnuse;
 pub mod km;
 pub mod cpumon;
 pub mod cred;
@@ -408,6 +410,9 @@ pub struct Task {
     pub persona: Option<persona::Persona>,
     /// `p_textoff`: where the image's slice starts in its file.
     pub textoff: i64,
+    /// `p_textvp`'s use of the image's vnode ([`vnuse`]), from its exec to
+    /// the next or its exit.
+    pub textvp: Option<vnuse::VnUse>,
     /// `p_uniqueid` and `p_puniqueid` (its parent's at its fork), and
     /// `p_uuid`, its image's UUID.
     pub uniqueid: u64,

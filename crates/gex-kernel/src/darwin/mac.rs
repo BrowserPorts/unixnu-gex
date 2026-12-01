@@ -71,6 +71,7 @@ pub mod op {
     pub const FILE_READ_XATTR: usize = 24;
     pub const FILE_REVOKE: usize = 25;
     pub const FILE_TEST_EXISTENCE: usize = 27;
+    pub const FILE_UNMOUNT: usize = 28;
     pub const FILE_WRITE: usize = 29;
     pub const FILE_WRITE_ACL: usize = 30;
     pub const FILE_WRITE_CREATE: usize = 31;

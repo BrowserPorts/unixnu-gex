@@ -470,7 +470,7 @@ impl Kernel {
     /// The vnode a mount covers (`vfs_vnodecovered`), as Sandbox reads it:
     /// the directory it is mounted on, on the mount below it; the root
     /// vnode for the root (`vfs_rootvnode`), which covers none.
-    fn darwin_covered_vnode(&mut self, mnt: &'static super::kern::Mount) -> Result<super::mac::SbVnode, Errno> {
+    pub(super) fn darwin_covered_vnode(&mut self, mnt: &'static super::kern::Mount) -> Result<super::mac::SbVnode, Errno> {
         const MNT_ROOTFS: u32 = 0x4000;
         let md = self.vfs.metadata(mnt.on)?;
         if mnt.flags() & MNT_ROOTFS != 0 {
@@ -856,7 +856,7 @@ impl Kernel {
 
     /// mount_common's failure after the device's open: VNOP_CLOSE of the
     /// block device, its last close (no other open of it), dkclose.
-    fn darwin_mount_close(&mut self, minor: u32, given: &str) {
+    pub(super) fn darwin_mount_close(&mut self, minor: u32, given: &str) {
         match super::dkopen::dkclose(minor, true) {
             Ok(()) => {}
             Err(super::dkopen::Refused::Errno(_)) => {}

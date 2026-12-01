@@ -1458,7 +1458,9 @@ pub struct Vfs {
 /// the order they were made. A process's table takes those it does not
 /// hold before each of its calls ([`Vfs::take_system_mounts`]); a fork's
 /// holds what its parent's did.
-static SYSTEM_MOUNTS: std::sync::Mutex<Vec<(String, Arc<dyn FileSystem>)>> = std::sync::Mutex::new(Vec::new());
+/// Each entry a mount made at its path, or (none) the topmost mount at its
+/// path removed (an unmount).
+static SYSTEM_MOUNTS: std::sync::Mutex<Vec<(String, Option<Arc<dyn FileSystem>>)>> = std::sync::Mutex::new(Vec::new());
 
 /// How many mounts [`SYSTEM_MOUNTS`] holds, read without its lock.
 static SYSTEM_MOUNT_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -1469,7 +1471,16 @@ static SYSTEM_MOUNT_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::A
 /// (`darwin::mountlist`) says what the others mounted.
 pub fn add_system_mount(at: &str, fs: Arc<dyn FileSystem>) {
     let mut all = SYSTEM_MOUNTS.lock().unwrap_or_else(|e| e.into_inner());
-    all.push((at.to_string(), fs));
+    all.push((at.to_string(), Some(fs)));
+    SYSTEM_MOUNT_COUNT.store(all.len(), std::sync::atomic::Ordering::Release);
+}
+
+/// A mount another process of the page removed (its unmount), put in
+/// [`SYSTEM_MOUNTS`] for this process's tables to take at their next call,
+/// as [`add_system_mount`] puts one it made.
+pub fn add_system_unmount(at: &str) {
+    let mut all = SYSTEM_MOUNTS.lock().unwrap_or_else(|e| e.into_inner());
+    all.push((at.to_string(), None));
     SYSTEM_MOUNT_COUNT.store(all.len(), std::sync::atomic::Ordering::Release);
 }
 
@@ -1691,7 +1702,7 @@ impl Vfs {
     pub fn system_mount(&mut self, at: &str, fs: Arc<dyn FileSystem>) {
         self.take_system_mounts();
         let mut all = SYSTEM_MOUNTS.lock().unwrap_or_else(|e| e.into_inner());
-        all.push((at.to_string(), Arc::clone(&fs)));
+        all.push((at.to_string(), Some(Arc::clone(&fs))));
         SYSTEM_MOUNT_COUNT.store(all.len(), std::sync::atomic::Ordering::Release);
         // (a mount another process made between the take and the push is
         // taken at this table's next call, this one again after it: the
@@ -1707,15 +1718,48 @@ impl Vfs {
         if SYSTEM_MOUNT_COUNT.load(std::sync::atomic::Ordering::Acquire) == self.system {
             return;
         }
-        let new: Vec<(String, Arc<dyn FileSystem>)> = {
+        let new: Vec<(String, Option<Arc<dyn FileSystem>>)> = {
             let all = SYSTEM_MOUNTS.lock().unwrap_or_else(|e| e.into_inner());
             let from = self.system.min(all.len());
             self.system = all.len();
             all[from..].to_vec()
         };
         for (at, fs) in new {
-            self.view.0.mount(&at, fs);
+            match fs {
+                Some(fs) => self.view.0.mount(&at, fs),
+                None => {
+                    self.view.0.unmount(&at);
+                }
+            }
         }
+        self.refresh();
+    }
+
+    /// Remove the topmost mount at absolute path `at` from the system mount
+    /// table ([`SYSTEM_MOUNTS`]), after taking the entries this table does
+    /// not hold yet, and here; every other process's table removes it
+    /// before its next call.
+    pub fn system_unmount(&mut self, at: &str) {
+        // The entries before it taken first, and this table past its own:
+        // an unmount taken again would remove what it uncovered.
+        let before: Vec<(String, Option<Arc<dyn FileSystem>>)> = {
+            let mut all = SYSTEM_MOUNTS.lock().unwrap_or_else(|e| e.into_inner());
+            let from = self.system.min(all.len());
+            let before = all[from..].to_vec();
+            all.push((at.to_string(), None));
+            SYSTEM_MOUNT_COUNT.store(all.len(), std::sync::atomic::Ordering::Release);
+            self.system = all.len();
+            before
+        };
+        for (p, fs) in before {
+            match fs {
+                Some(fs) => self.view.0.mount(&p, fs),
+                None => {
+                    self.view.0.unmount(&p);
+                }
+            }
+        }
+        self.view.0.unmount(at);
         self.refresh();
     }
 

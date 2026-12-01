@@ -10,7 +10,11 @@
 // answered by vn_pathconf alone, getattrlist's attributes (bindfs's tag,
 // the mount's fsid, the root's ids 2, no ACL or UUIDs) and its volume's
 // (bindfs's capabilities from the lower volume's), and nothing written
-// (EROFS).
+// (EROFS). Then unmount(2): a path in it that is not its root (EINVAL);
+// busy (EBUSY) while a file of it is open, mapped or a working directory,
+// or its root is one (bindfs_unmount's own check), and still mounted
+// after each; unmounted once none is, the directory it covered found
+// again, which is then no mount's root (EINVAL).
 //
 // With no argument the program runs as root; "noent" is the program
 // without the entitlement.
@@ -22,6 +26,7 @@
 #include <fcntl.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -130,9 +135,9 @@ static int mounted(const char *firmware) {
     snprintf(lowsub, sizeof lowsub, "%s/ramdisk", lower);
     snprintf(file, sizeof file, "%s/vinyl_02_Mav16.Release.bbfw", firmware);
     snprintf(lowfile, sizeof lowfile, "%s/vinyl_02_Mav16.Release.bbfw", lower);
-    struct statfs low, sf;
-    struct stat lst, lsub, lfile, st;
-    if (statfs(lower, &low) || stat(lower, &lst) || stat(lowsub, &lsub) || stat(lowfile, &lfile)) {
+    struct statfs low, sf, under;
+    struct stat lst, lsub, lfile, st, covered;
+    if (statfs(lower, &low) || stat(lower, &lst) || stat(lowsub, &lsub) || stat(lowfile, &lfile) || stat(firmware, &covered) || statfs(firmware, &under)) {
         printf("bindmnt %s: the lower files: errno %d\n", what, errno);
         return 1;
     }
@@ -190,6 +195,28 @@ static int mounted(const char *firmware) {
     bad |= expect("a file made in it", open(made, O_WRONLY | O_CREAT, 0644), EROFS);
     bad |= expect("a file unlinked in it", unlink(file), EROFS);
     bad |= expect("a file of it opened to write", open(file, O_WRONLY), EROFS);
+    bad |= expect("unmount of a directory in it", unmount(sub, 0), EINVAL);
+    int fd = open(file, O_RDONLY);
+    bad |= check("a file of it open", fd >= 0);
+    bad |= expect("unmount with a file of it open", unmount(firmware, 0), EBUSY);
+    void *map = fd >= 0 ? mmap(NULL, 4096, PROT_READ, MAP_SHARED, fd, 0) : MAP_FAILED;
+    if (fd >= 0) close(fd);
+    bad |= check("a file of it mapped", map != MAP_FAILED);
+    bad |= expect("unmount with a file of it mapped", unmount(firmware, 0), EBUSY);
+    if (map != MAP_FAILED) munmap(map, 4096);
+    bad |= check("a directory in it the working directory", chdir(sub) == 0);
+    bad |= expect("unmount with a directory in it the working directory", unmount(firmware, 0), EBUSY);
+    bad |= check("its root the working directory", chdir(firmware) == 0);
+    bad |= expect("unmount with its root the working directory", unmount(firmware, 0), EBUSY);
+    bad |= check("back to /", chdir("/") == 0);
+    bad |= check("still mounted", statfs(firmware, &sf) == 0 && strcmp(sf.f_fstypename, "bindfs") == 0);
+    if (unmount(firmware, 0) != 0) {
+        printf("bindmnt %s: unmount: errno %d\n", what, errno);
+        return 1;
+    }
+    bad |= check("the covered directory again", stat(firmware, &st) == 0 && st.st_ino == covered.st_ino && st.st_dev == covered.st_dev);
+    bad |= check("its mount again", statfs(firmware, &sf) == 0 && strcmp(sf.f_fstypename, under.f_fstypename) == 0 && sf.f_fsid.val[0] == under.f_fsid.val[0]);
+    bad |= expect("unmount once unmounted", unmount(firmware, 0), EINVAL);
     return bad;
 }
 

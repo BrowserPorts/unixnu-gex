@@ -528,16 +528,21 @@ pub(crate) fn fill_boot_mounts() {
 /// boot's. Each mount this process has gets its state (the same mount, in
 /// the same place); each it has not is appended. The mounts appended,
 /// which another process made (or made from the boot).
-pub(crate) fn take_up_mounts(boot: usize, got: Vec<(String, From, u64, Fs, Option<super::volattrs::Vol>, u32, MountState)>) -> Result<Vec<&'static Mount>, String> {
+/// Returns the mounts appended, and those of this process's that the
+/// system's list has unmounted since (`MNT_LDEAD` now), whose files go.
+pub(crate) fn take_up_mounts(boot: usize, got: Vec<(String, From, u64, Fs, Option<super::volattrs::Vol>, u32, MountState)>) -> Result<(Vec<&'static Mount>, Vec<&'static Mount>), String> {
     let mut l = MOUNT_LIST.write().unwrap_or_else(|e| e.into_inner());
     if got.len() < l.len() || boot > got.len() {
         return Err(format!("{} mounts ({} the boot's) for this process's {}: the list only grows", got.len(), boot, l.len()));
     }
-    let mut added = Vec::new();
+    let (mut added, mut gone) = (Vec::new(), Vec::new());
     for (i, (on, from, fsid, fs, vol, owner, state)) in got.into_iter().enumerate() {
         if let Some(m) = l.get(i) {
             if m.on != on || m.from != from || m.fsid != fsid {
                 return Err(format!("its mount {i} on {on} for this process's on {}", m.on));
+            }
+            if m.state().lflag & MNT_LDEAD == 0 && state.lflag & MNT_LDEAD != 0 {
+                gone.push(*m);
             }
             m.set_state(state);
             continue;
@@ -547,7 +552,7 @@ pub(crate) fn take_up_mounts(boot: usize, got: Vec<(String, From, u64, Fs, Optio
         added.push(m);
     }
     BOOT_MOUNTS.store(boot, std::sync::atomic::Ordering::Release);
-    Ok(added)
+    Ok((added, gone))
 }
 
 /// The mounts, in the order of the mount list (`mount_list_remove` has
@@ -1242,6 +1247,7 @@ impl Kernel {
             sys::FSYNC | sys::FSYNC_NOCANCEL | sys::FDATASYNC => res(self.darwin_fsync(m, a[0] as i32)),
             sys::MOUNT => res(self.darwin_mount(m, a)),
             sys::FMOUNT => res(self.darwin_fmount(m, a)),
+            sys::UNMOUNT => res(self.darwin_unmount(m, a)),
             sys::GETXATTR => res(self.darwin_getxattr(m, false, a)),
             sys::FGETXATTR => res(self.darwin_getxattr(m, true, a)),
             sys::SETATTRLIST => res(self.darwin_setattrlist(m, a)),

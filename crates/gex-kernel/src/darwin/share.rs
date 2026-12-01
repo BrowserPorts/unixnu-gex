@@ -250,6 +250,13 @@ pub mod op {
     /// and the list's count of mounts alone (8 bytes each:
     /// [`super::super::mountlist::system_count`]).
     pub const MOUNTS_PEEK: u32 = 84;
+    /// A process of the page starts or stops holding a vnode
+    /// ([`super::super::vnuse`]): the request its pid, the vnode's mount's
+    /// `fsid` and inode number, and 1 or 0.
+    pub const VNUSE: u32 = 85;
+    /// How many vnodes of a mount are in use, its root left out: the
+    /// request the `fsid` and the root's inode number; the answer 8 bytes.
+    pub const VNUSE_BUSY: u32 = 86;
 }
 
 /// Pid 1, Darwin's first process, in the kernel's group and session in
@@ -1114,6 +1121,7 @@ pub fn serve(op: u32, req: &[u8], out: &mut [u8]) -> i64 {
         }
         op::CORPSE_REGISTER | op::CORPSE_FIND | op::CORPSE_REMOVE => super::corpse::serve_registry(op, req, out),
         op::NX => super::disknode::serve(req, out),
+        op::VNUSE | op::VNUSE_BUSY => super::vnuse::serve(op, req, out),
         op::BOOT_PAYLOAD => {
             let (32, 32..) = (req.len(), out.len()) else { return -EINVAL };
             let got = BOOT_DIGEST.get_or_init(|| req.try_into().unwrap());
@@ -1542,7 +1550,7 @@ mod tests {
 
     #[test]
     fn every_call_has_a_number_of_its_own() {
-        let mut all = vec![op::NEXT, op::ORIGIN, op::SYSTEM_STRING, op::TC_SET_STATIC, op::TC_QUERY, op::TC_HAS_UUID, op::TC_LOAD, op::TC_BOOT_LOADED, op::TC_MARK_LOADED, op::CO_FORK, op::CO_ADOPT_CORPSE, op::CO_EXEC, op::CO_MEMBERSHIP, op::CO_THREAD_GROUP, op::CO_PRIVILEGED, op::CO_LEADER, op::CO_TASK_TERMINATED, op::CO_ACTIVATE, op::CO_RELEASE, op::CO_PLACE, op::CO_LIST, op::CO_CREATE, op::CO_TERMINATE, op::CO_KIND, op::CO_SET_NAME, op::HELD_CLAIM, op::HELD_HOLDER, op::HELD_LET_GO, op::HELD_ANY, op::HELD_TOUCH, op::HELD_COUNT, op::VALUE, op::BOOT_PAYLOAD, op::DEV_TIMES, op::MAILBOX_PUT, op::MAILBOX_TAKE, op::IPC_TAKE, op::IPC_PUT, op::IPC_LOST, op::WHOLE_TAKE, op::WHOLE_PUT, op::SCHED, op::PROC_SEED, op::RECORD_PUT, op::RECORD_GET, op::RECORD_EXITED, op::CHANGE_POST, op::CHANGE_TAKE, op::CHANGE_DONE, op::CHANGE_STATE, op::JOB_SET, op::DWAIT, op::SPAWN_ACK, op::SPAWN_TAKE, op::EXECED, op::DSETPGID, op::SPAWN_POLICY, op::NX];
+        let mut all = vec![op::NEXT, op::ORIGIN, op::SYSTEM_STRING, op::TC_SET_STATIC, op::TC_QUERY, op::TC_HAS_UUID, op::TC_LOAD, op::TC_BOOT_LOADED, op::TC_MARK_LOADED, op::CO_FORK, op::CO_ADOPT_CORPSE, op::CO_EXEC, op::CO_MEMBERSHIP, op::CO_THREAD_GROUP, op::CO_PRIVILEGED, op::CO_LEADER, op::CO_TASK_TERMINATED, op::CO_ACTIVATE, op::CO_RELEASE, op::CO_PLACE, op::CO_LIST, op::CO_CREATE, op::CO_TERMINATE, op::CO_KIND, op::CO_SET_NAME, op::HELD_CLAIM, op::HELD_HOLDER, op::HELD_LET_GO, op::HELD_ANY, op::HELD_TOUCH, op::HELD_COUNT, op::VALUE, op::BOOT_PAYLOAD, op::DEV_TIMES, op::MAILBOX_PUT, op::MAILBOX_TAKE, op::IPC_TAKE, op::IPC_PUT, op::IPC_LOST, op::WHOLE_TAKE, op::WHOLE_PUT, op::SCHED, op::PROC_SEED, op::RECORD_PUT, op::RECORD_GET, op::RECORD_EXITED, op::CHANGE_POST, op::CHANGE_TAKE, op::CHANGE_DONE, op::CHANGE_STATE, op::JOB_SET, op::DWAIT, op::SPAWN_ACK, op::SPAWN_TAKE, op::EXECED, op::DSETPGID, op::SPAWN_POLICY, op::NX, op::VNUSE, op::VNUSE_BUSY];
         let n = all.len();
         all.sort_unstable();
         all.dedup();

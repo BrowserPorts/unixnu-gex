@@ -1,5 +1,6 @@
 //! What a call changes of another process's state that is its own (its
-//! task policy, its nice value, its job state).
+//! task policy, its nice value, its job state), or reads of it that only
+//! the process can give (its usage, from its own ledgers and pages).
 //!
 //! Natively the caller changes it in the one process table, under its
 //! lock. In the page that state is its process's own table's, in that
@@ -32,6 +33,10 @@ pub enum Change {
     /// `pid_resume`'s release (EPERM when it holds none).
     PidSuspend,
     PidResume,
+    /// `proc_get_rusage`'s `gather_rusage_info` of a live process: the
+    /// task's usage now (a [`super::rusage::Record`]'s bytes), its pages
+    /// looked at.
+    Usage,
 }
 
 impl Change {
@@ -61,6 +66,7 @@ impl Change {
             Change::Terminated => p.u8(5),
             Change::PidSuspend => p.u8(6),
             Change::PidResume => p.u8(7),
+            Change::Usage => p.u8(8),
         }
     }
 
@@ -74,6 +80,7 @@ impl Change {
             5 => Change::Terminated,
             6 => Change::PidSuspend,
             7 => Change::PidResume,
+            8 => Change::Usage,
             _ => return Err(g.bad("a change")),
         })
     }
@@ -104,22 +111,30 @@ impl Kernel {
         if self.procs.holds(pid) || !self.procs.is_shared() {
             return self.darwin_change_here(pid, c);
         }
-        // Nothing of the system's held while it waits: the process making
-        // it may need the IPC table.
         // (a process gone: a job's ESRCH, as no cell is found)
         let gone = || match c {
             Change::PidSuspend | Change::PidResume => Err(Errno::ESRCH),
             _ => Ok(()),
         };
-        let Some(ticket) = super::share::change_post(pid, &c.bytes()) else { return gone() };
+        match self.darwin_change_remote(pid, c) {
+            Some(r) => r.map(|_| ()),
+            None => gone(),
+        }
+    }
+
+    /// In the page, `c` made by process `pid`'s own kernel, waited for: its
+    /// answer, or its error; none when the process ended first (or had).
+    pub(crate) fn darwin_change_remote(&mut self, pid: i32, c: Change) -> Option<Result<Vec<u8>, Errno>> {
+        let ticket = super::share::change_post(pid, &c.bytes())?;
         if let Some(link) = self.ipc().links.values().find(|l| l.pid == pid).cloned() {
             link.ring();
         }
+        // Nothing of the system's held while it waits: the process making
+        // it may need the IPC table.
         self.darwin_ipc_leave();
-        match super::share::change_wait(pid, ticket) {
-            Some(0) => Ok(()),
-            Some(e) => Err(super::errno::errno_of(e)),
-            None => gone(),
+        match super::share::change_wait(pid, ticket)? {
+            (0, answer) => Some(Ok(answer)),
+            (e, _) => Some(Err(super::errno::errno_of(e))),
         }
     }
 
@@ -186,13 +201,14 @@ impl Kernel {
                 // Held threads wait on the host's readiness wake.
                 self.fd_activity = true;
             }
+            Change::Usage => panic!("gex: a process's usage is read, not changed (darwin_changes_apply makes it)"),
         }
         Ok(())
     }
 
     /// In the page, the changes other processes left for this one, made,
     /// each one's result given back for its caller.
-    pub(crate) fn darwin_changes_apply(&mut self) {
+    pub(crate) fn darwin_changes_apply(&mut self, m: &mut crate::GuestMem<'_>) {
         if !self.procs.is_shared() {
             return;
         }
@@ -207,15 +223,19 @@ impl Kernel {
                 Ok(c) => c,
                 Err(e) => panic!("gex: a change for process {pid} in the global kernel is not one ({e:?})"),
             };
-            results.push((ticket, self.darwin_change_here(pid, c).err().map_or(0, |e| e.0 as i32)));
+            let (e, answer) = match c {
+                Change::Usage => (0, self.darwin_rusage_own(m).wire()),
+                c => (self.darwin_change_here(pid, c).err().map_or(0, |e| e.0 as i32), Vec::new()),
+            };
+            results.push((ticket, e, answer));
         }
         // What the changes made of its record, before any caller goes on
         // to read it.
         if self.dtask.record_sent.is_some() {
             self.darwin_record_send();
         }
-        for (ticket, r) in results {
-            super::share::change_done(pid, ticket, r);
+        for (ticket, e, answer) in results {
+            super::share::change_done(pid, ticket, e, &answer);
         }
         crate::wait::notify(super::ipc::wire::table_queue());
     }
@@ -227,10 +247,11 @@ mod tests {
 
     #[test]
     fn a_change_is_the_same_change_after_its_bytes() {
-        for c in [Change::Nice(-3), Change::DarwinBg { external: true, on: false }, Change::GpuDenied(true), Change::Role(4), Change::GameMode(true), Change::Terminated, Change::PidSuspend, Change::PidResume] {
+        for c in [Change::Nice(-3), Change::DarwinBg { external: true, on: false }, Change::GpuDenied(true), Change::Role(4), Change::GameMode(true), Change::Terminated, Change::PidSuspend, Change::PidResume, Change::Usage] {
             assert_eq!(Change::of_bytes(&c.bytes()), Ok(c));
         }
         assert!(Change::of_bytes(&[9]).is_err());
+        assert!(Change::of_bytes(&[8, 0]).is_err());
         assert!(Change::of_bytes(&[0, 1]).is_err());
     }
 }

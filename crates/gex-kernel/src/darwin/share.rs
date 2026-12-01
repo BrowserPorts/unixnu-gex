@@ -159,9 +159,10 @@ pub mod op {
     /// a post's request the pid and the change, its answer the ticket (8
     /// bytes), `-ESRCH` for a process that has no record or has exited; a
     /// take's the pid, its answer each change pending (its ticket and
-    /// bytes); a done's the pid, the ticket and its errno; a state's the
-    /// pid and the ticket, its answer 0 pending, 1 and the errno done, 2
-    /// gone (the process ended first).
+    /// bytes); a done's the pid, the ticket, its errno and what it
+    /// answers (bytes, none for a change that answers nothing); a state's
+    /// the pid and the ticket, its answer 0 pending, 1, the errno and the
+    /// answer done, 2 gone (the process ended first).
     pub const CHANGE_POST: u32 = 57;
     pub const CHANGE_TAKE: u32 = 58;
     pub const CHANGE_DONE: u32 = 59;
@@ -634,7 +635,7 @@ pub fn dwait(ppid: i32, (want, group): (i32, bool), jobs: crate::syscalls::JobWa
 struct Changes {
     next: u64,
     pending: Vec<(u64, Vec<u8>)>,
-    done: std::collections::BTreeMap<u64, i32>,
+    done: std::collections::BTreeMap<u64, (i32, Vec<u8>)>,
     gone: bool,
 }
 
@@ -675,25 +676,30 @@ pub(crate) fn change_take(pid: i32) -> Vec<(u64, Vec<u8>)> {
     out
 }
 
-/// Change `ticket` for process `pid` made, with errno `e` (0 for none).
-pub(crate) fn change_done(pid: i32, ticket: u64, e: i32) {
+/// Change `ticket` for process `pid` made, with errno `e` (0 for none)
+/// and what it answers.
+pub(crate) fn change_done(pid: i32, ticket: u64, e: i32, answer: &[u8]) {
     let Some(r) = remote() else { return };
     let mut req = pid.to_le_bytes().to_vec();
     req.extend_from_slice(&ticket.to_le_bytes());
     req.extend_from_slice(&e.to_le_bytes());
+    req.extend_from_slice(answer);
     call(r, op::CHANGE_DONE, &req, &mut []);
 }
 
-/// Wait for change `ticket` for process `pid` to be made: its errno, none
-/// when the process ended first.
-pub(crate) fn change_wait(pid: i32, ticket: u64) -> Option<i32> {
+/// The longest answer a change gives.
+pub(crate) const CHANGE_ANSWER_MAX: usize = 512;
+
+/// Wait for change `ticket` for process `pid` to be made: its errno and
+/// answer, none when the process ended first.
+pub(crate) fn change_wait(pid: i32, ticket: u64) -> Option<(i32, Vec<u8>)> {
     let r = remote().expect("a change through the global kernel");
     let mut req = pid.to_le_bytes().to_vec();
     req.extend_from_slice(&ticket.to_le_bytes());
     let mut got = None;
     let since = super::time::Instant::now();
     (r.park)(super::ipc::wire::table_queue(), &mut || {
-        let mut o = [0u8; 5];
+        let mut o = [0u8; 5 + CHANGE_ANSWER_MAX];
         let n = (r.call)(op::CHANGE_STATE, &req, &mut o);
         match (n, o[0]) {
             (1.., 0) => {
@@ -702,8 +708,8 @@ pub(crate) fn change_wait(pid: i32, ticket: u64) -> Option<i32> {
                 }
                 false
             }
-            (5, 1) => {
-                got = Some(Some(i32::from_le_bytes(o[1..5].try_into().unwrap())));
+            (5.., 1) => {
+                got = Some(Some((i32::from_le_bytes(o[1..5].try_into().unwrap()), o[5..n as usize].to_vec())));
                 true
             }
             (1.., 2) => {
@@ -1339,11 +1345,14 @@ pub fn serve(op: u32, req: &[u8], out: &mut [u8]) -> i64 {
             p.0.len() as i64
         }
         op::CHANGE_DONE => {
-            let 16 = req.len() else { return -EINVAL };
+            let 16.. = req.len() else { return -EINVAL };
+            if req.len() - 16 > CHANGE_ANSWER_MAX {
+                return -EINVAL;
+            }
             let pid = i32::from_le_bytes(req[..4].try_into().unwrap());
             let t = u64::from_le_bytes(req[4..12].try_into().unwrap());
             let e = i32::from_le_bytes(req[12..16].try_into().unwrap());
-            changes().entry(pid).or_default().done.insert(t, e);
+            changes().entry(pid).or_default().done.insert(t, (e, req[16..].to_vec()));
             0
         }
         op::CHANGE_STATE => {
@@ -1352,10 +1361,16 @@ pub fn serve(op: u32, req: &[u8], out: &mut [u8]) -> i64 {
             let t = u64::from_le_bytes(req[4..12].try_into().unwrap());
             let mut c = changes();
             let Some(x) = c.get_mut(&pid) else { return -EINVAL };
-            if let Some(e) = x.done.remove(&t) {
+            if let Some((e, answer)) = x.done.get(&t) {
+                let n = 5 + answer.len();
+                if out.len() < n {
+                    return -EINVAL;
+                }
                 out[0] = 1;
                 out[1..5].copy_from_slice(&e.to_le_bytes());
-                return 5;
+                out[5..n].copy_from_slice(answer);
+                x.done.remove(&t);
+                return n as i64;
             }
             out[0] = if x.gone { 2 } else { 0 };
             1
@@ -1540,6 +1555,21 @@ mod tests {
         done.extend_from_slice(&1i32.to_le_bytes());
         assert_eq!(serve(op::CHANGE_DONE, &done, &mut []), 0);
         assert_eq!(state(t), (5, [1, 1, 0, 0, 0]));
+        // A change's answer comes back with its errno.
+        let (_, t3) = post(&[8]);
+        assert_eq!(serve(op::CHANGE_TAKE, &pid.to_le_bytes(), &mut out), 17);
+        let mut done = pid.to_le_bytes().to_vec();
+        done.extend_from_slice(&t3.to_le_bytes());
+        done.extend_from_slice(&0i32.to_le_bytes());
+        done.extend_from_slice(&[9, 8, 7]);
+        assert_eq!(serve(op::CHANGE_DONE, &done, &mut []), 0);
+        let mut req = pid.to_le_bytes().to_vec();
+        req.extend_from_slice(&t3.to_le_bytes());
+        let mut small = [0u8; 5];
+        assert_eq!(serve(op::CHANGE_STATE, &req, &mut small), -22, "an answer that does not fit stays");
+        let mut o = [0u8; 16];
+        assert_eq!(serve(op::CHANGE_STATE, &req, &mut o), 8);
+        assert_eq!(o[..8], [1, 0, 0, 0, 0, 9, 8, 7]);
         // One pending when the process ends: gone, and the exit says so.
         let (_, t2) = post(&[6]);
         assert!(record_process_exited(pid));

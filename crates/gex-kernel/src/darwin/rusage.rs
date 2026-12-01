@@ -178,6 +178,23 @@ impl Record {
         Ok(Record { w, unkept: g.u64()? })
     }
 
+    /// The record, unkept fields with it, as another process of the page
+    /// is given it ([`super::change::Change::Usage`]'s answer).
+    pub(crate) fn wire(&self) -> Vec<u8> {
+        let mut p = super::ipc::wire::Put::default();
+        self.put(&mut p);
+        p.0
+    }
+
+    pub(crate) fn of_wire(b: &[u8]) -> Result<Record, super::ipc::wire::Bad> {
+        let g = &mut super::ipc::wire::Get::new(b);
+        let r = Record::get(g)?;
+        if !g.done() {
+            return Err(g.bad("the end of a usage record"));
+        }
+        Ok(r)
+    }
+
     /// The structure's bytes.
     pub fn bytes(&self) -> Vec<u8> {
         self.w.iter().flat_map(|v| v.to_le_bytes()).collect()
@@ -956,29 +973,39 @@ impl Kernel {
             self.darwin_unimplemented("proc_pid_rusage of kernel_task (the kernel task's ledgers and recount totals)".into());
             return Err(ESRCH);
         }
-        let r = match target.rusage.exited() {
-            Some(r) => r,
-            None => {
-                let mut i = input(&self.procs, pid, &target);
-                i.instructions = if pid == self.pid {
-                    let mut k = m.kernel();
-                    cpmu::instructions(&|| self.procs.dead_instructions(pid), target.threads.as_deref(), &mut |a| k.read_u64(a).ok())
-                } else {
-                    instructions_from_outside(&self.procs, pid, &target)
-                };
-                if pid == self.pid {
-                    if let Some(fp) = self.darwin_footprint_now(m) {
-                        i.footprint = Some(fp as u64);
-                        i.resident = Some(self.dtask.rusage.meter.lock().pages().resident * (super::mach::PAGE_MASK + 1));
-                        i.footprint_peaks = self.procs.jetsam().ledgers.get(&pid).map(|l| (l.lifetime_max as u64, l.interval_max as u64));
+        let r = if pid != self.pid && self.procs.is_shared() && !self.procs.holds(pid) {
+            // In the page another process's ledgers, counters and pages are
+            // in its own memory: it gathers its usage, an ended one's
+            // `p_ru` is in its record.
+            let exited = |t: &super::procinfo::Public| t.table.as_ref().and_then(|f| f.exited);
+            match exited(&target) {
+                Some(r) => r,
+                None => match self.darwin_change_remote(pid, super::change::Change::Usage) {
+                    Some(Ok(b)) => Record::of_wire(&b).unwrap_or_else(|e| panic!("gex: process {pid}'s usage is not a record ({e:?})")),
+                    Some(Err(e)) => return Err(e.0 as i32),
+                    // It ended as it was asked: its `p_ru`, unless it is
+                    // gone (`proc_find_zombref` finds none).
+                    None => match self.darwin_public(pid).and_then(|(t, _)| exited(&t)) {
+                        Some(r) => r,
+                        None => return Err(ESRCH),
+                    },
+                },
+            }
+        } else {
+            match target.rusage.exited() {
+                Some(r) => r,
+                None if pid == self.pid => self.darwin_rusage_own(m),
+                None => {
+                    let mut i = input(&self.procs, pid, &target);
+                    i.instructions = instructions_from_outside(&self.procs, pid, &target);
+                    if let Some(l) = footprint_from_outside(&self.procs, pid, &target) {
+                        i.footprint = Some(l.footprint);
+                        i.resident = Some(l.resident);
+                        i.footprint_peaks = Some(l.peaks);
                     }
-                } else if let Some(l) = footprint_from_outside(&self.procs, pid, &target) {
-                    i.footprint = Some(l.footprint);
-                    i.resident = Some(l.resident);
-                    i.footprint_peaks = Some(l.peaks);
+                    i.bills = Some(self.darwin_bank_bills(pid, target.uniqueid, &target.rusage));
+                    gather(&i)
                 }
-                i.bills = Some(self.darwin_bank_bills(pid, target.uniqueid, &target.rusage));
-                gather(&i)
             }
         };
         let unkept = r.unkept_within(size);
@@ -991,6 +1018,25 @@ impl Kernel {
         }
         m.write(buf, &r.bytes()[..size]).map_err(|_| EFAULT)?;
         Ok(0)
+    }
+
+    /// `gather_rusage_info` of this live process: its usage now, its pages
+    /// looked at (the ledger told).
+    pub(crate) fn darwin_rusage_own(&mut self, m: &mut GuestMem<'_>) -> Record {
+        let pid = self.pid;
+        let (target, _) = self.darwin_public(pid).expect("the process's own record");
+        let mut i = input(&self.procs, pid, &target);
+        i.instructions = {
+            let mut k = m.kernel();
+            cpmu::instructions(&|| self.procs.dead_instructions(pid), target.threads.as_deref(), &mut |a| k.read_u64(a).ok())
+        };
+        if let Some(fp) = self.darwin_footprint_now(m) {
+            i.footprint = Some(fp as u64);
+            i.resident = Some(self.dtask.rusage.meter.lock().pages().resident * (super::mach::PAGE_MASK + 1));
+            i.footprint_peaks = self.procs.jetsam().ledgers.get(&pid).map(|l| (l.lifetime_max as u64, l.interval_max as u64));
+        }
+        i.bills = Some(self.darwin_bank_bills(pid, target.uniqueid, &target.rusage));
+        gather(&i)
     }
 
     /// Thread `tid`'s requested QoS, overrides or own DARWIN_BG may have

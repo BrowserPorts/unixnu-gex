@@ -88,6 +88,10 @@ fn start(h: &mut Host, path: &str, argv: &[String], envp: &[String]) -> Result<u
     if !EXEC_FRESH.with(|c| c.replace(false)) {
         return Err(load("a Darwin program's exec on a memory another program ran in (an exec of a Darwin process goes through its kernel's execve)".into()));
     }
+    // The per-thread clocks are the kernel's from the start, as gexc
+    // installs them before any process: the start's own accounting (the
+    // exec's QoS credit) reads them.
+    install_thread_clock();
     // Pid 1 is launchd, the kernel's first process, when the page names it
     // its init: dyld boots the system from pid 1, so no other Darwin
     // program is (the page's programs are pid 1's children when it names
@@ -397,7 +401,6 @@ fn start(h: &mut Host, path: &str, argv: &[String], envp: &[String]) -> Result<u
     data.write((c + ctx::SAFEPOINT_COUNTER) as u64, &1024i32.to_le_bytes()).map_err(|_| load("its thread's context is outside the memory".into()))?;
     h.threads.reset(h.kernel.pid, ctx_addr, ThreadCell::new(Run::new(entry, Waiting::Runnable)));
     set_current(h, 0);
-    install_thread_clock();
     darwin::workq::thread_started(h.kernel.tid);
     // Its processor time counts from here, as the native host's thread
     // loop starts it.

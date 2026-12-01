@@ -100,6 +100,7 @@ struct Bsd {
 static BSD: Mutex<Option<Bsd>> = Mutex::new(None);
 
 fn bsd<R>(f: impl FnOnce(&mut Bsd) -> R) -> R {
+    let _system = super::ttyshare::hold();
     let mut g = BSD.lock().unwrap_or_else(|e| e.into_inner());
     // pty_init's nodes: root's, group wheel, 0666.
     let b = g.get_or_insert_with(|| Bsd { ttys: vec![None; NPTY as usize], nodes: vec![PtsNode { uid: UID_ROOT, gid: GID_WHEEL, mode: 0o666 }; NPTY as usize] });
@@ -115,11 +116,6 @@ fn bsd_get_ioctl(minor: u32, open_flag: u32) -> Got {
     bsd(|b| {
         let slot = &mut b.ttys[minor as usize];
         if open_flag & (pf::OPEN_M | pf::OPEN_S) != 0 && slot.is_none() {
-            // Made once for the system: another process of the page's is in
-            // its memory.
-            if super::held::noted_claim(super::held::Kind::BsdPty, &minor.to_le_bytes(), || format!("the BSD pty {minor}'s terminal")) {
-                return Got::None;
-            }
             *slot = Some(new_tty(PTY_DRIVER, minor));
         }
         slot.as_ref().map_or(Got::None, |t| Got::Tty(Arc::clone(t)))
@@ -202,6 +198,37 @@ pub struct Pti {
     pub minor: u32,
 }
 
+impl Pti {
+    /// Its state, beside its terminal's ([`super::tty::Tty::put`]).
+    pub(crate) fn put(&self, p: &mut super::ipc::wire::Put) {
+        let d = &self.drv;
+        p.u32(d.primary);
+        p.u32(d.replica);
+        for b in [d.fix_7828447, d.fix_7070978, d.mac_notify, d.open_reset] {
+            p.bool(b);
+        }
+        p.u32(self.flags);
+        for q in [&self.selr, &self.selw] {
+            p.u32(q.id());
+            p.u64(q.wakes());
+        }
+        p.u64(self.selr_revokes);
+        p.u64(self.selw_revokes);
+        p.u8(self.send);
+        p.u8(self.ucntl);
+        p.u32(self.minor);
+    }
+
+    /// A state [`Self::put`] gave: its queues the system's.
+    pub(crate) fn get(g: &mut super::ipc::wire::Get<'_>) -> Result<Pti, super::ipc::wire::Bad> {
+        let drv = TtyDevT { primary: g.u32()?, replica: g.u32()?, fix_7828447: g.bool()?, fix_7070978: g.bool()?, mac_notify: g.bool()?, open_reset: g.bool()? };
+        let flags = g.u32()?;
+        let selr = crate::wait::Queue::shared(g.u32()?, g.u64()?);
+        let selw = crate::wait::Queue::shared(g.u32()?, g.u64()?);
+        Ok(Pti { drv, flags, selr, selw, selr_revokes: g.u64()?, selw_revokes: g.u64()?, send: g.u8()?, ucntl: g.u8()?, minor: g.u32()? })
+    }
+}
+
 /// `_state`'s slot: the terminal and `PF_OPEN_M` and `PF_OPEN_S`.
 struct Slot {
     tty: Arc<TtyCell>,
@@ -232,6 +259,7 @@ static PTMX_MAX: AtomicI32 = AtomicI32::new(PTMX_MAX_DEFAULT);
 
 /// `sysctl_ptmx_max`: the value, and a new one in (0, PTMX_MAX_HARD].
 pub fn ptmx_max(new: Option<i32>) -> Result<i32, Errno> {
+    let _system = super::ttyshare::hold();
     let old = PTMX_MAX.load(Ordering::Relaxed);
     if let Some(v) = new {
         if v > 0 && v <= PTMX_MAX_HARD {
@@ -243,8 +271,69 @@ pub fn ptmx_max(new: Option<i32>) -> Result<i32, Errno> {
     Ok(old)
 }
 
-fn state() -> std::sync::MutexGuard<'static, State> {
-    STATE.lock().unwrap_or_else(|e| e.into_inner())
+/// `_state` locked: in the page, inside a hold of the system's
+/// terminals ([`super::ttyshare`]), let go after the lock.
+struct StateGuard {
+    g: std::sync::MutexGuard<'static, State>,
+    _hold: super::ttyshare::Hold,
+}
+
+impl std::ops::Deref for StateGuard {
+    type Target = State;
+    fn deref(&self) -> &State {
+        &self.g
+    }
+}
+
+impl std::ops::DerefMut for StateGuard {
+    fn deref_mut(&mut self) -> &mut State {
+        &mut self.g
+    }
+}
+
+fn state() -> StateGuard {
+    let hold = super::ttyshare::hold();
+    StateGuard { g: STATE.lock().unwrap_or_else(|e| e.into_inner()), _hold: hold }
+}
+
+/// A slot of `_state` as the system's terminals have it
+/// ([`super::ttyshare`]): its terminal, open bits and node.
+pub(crate) type SlotOf = Option<(Arc<TtyCell>, u32, Option<PtsNode>)>;
+
+/// `_state`'s slots and free count, inside the hold.
+pub(crate) fn slots() -> (Vec<SlotOf>, usize) {
+    let s = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    (s.list.iter().map(|e| e.as_ref().map(|s| (Arc::clone(&s.tty), s.open, s.node))).collect(), s.free)
+}
+
+/// The system's slots taken up in place of this process's.
+pub(crate) fn set_slots(list: Vec<SlotOf>, free: usize) {
+    let mut s = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    s.list = list.into_iter().map(|e| e.map(|(tty, open, node)| Slot { tty, open, node })).collect();
+    s.free = free;
+}
+
+/// The BSD ptys' terminals and nodes, inside the hold.
+pub(crate) fn bsd_ttys() -> (Vec<Option<Arc<TtyCell>>>, Vec<PtsNode>) {
+    let g = BSD.lock().unwrap_or_else(|e| e.into_inner());
+    match g.as_ref() {
+        Some(b) => (b.ttys.clone(), b.nodes.clone()),
+        None => (Vec::new(), Vec::new()),
+    }
+}
+
+/// The system's BSD ptys taken up (none made yet when `ttys` is empty).
+pub(crate) fn set_bsd_ttys(ttys: Vec<Option<Arc<TtyCell>>>, nodes: Vec<PtsNode>) {
+    *BSD.lock().unwrap_or_else(|e| e.into_inner()) = (!ttys.is_empty()).then_some(Bsd { ttys, nodes });
+}
+
+/// `ptmx_max` as it is, and set, inside the hold.
+pub(crate) fn ptmx_max_raw() -> i32 {
+    PTMX_MAX.load(Ordering::Relaxed)
+}
+
+pub(crate) fn set_ptmx_max_raw(v: i32) {
+    PTMX_MAX.store(v, Ordering::Relaxed);
 }
 
 /// `ptmx_clone(dev, DEVFS_CLONE_ALLOC)`: the minor a lookup of
@@ -286,11 +375,6 @@ pub fn ptmx_get_ioctl(minor: u32, open_flag: u32) -> Got {
         if s.list[m].is_some() {
             return Got::Raced;
         }
-        // The minor is the first free of the system's: one another process
-        // of the page has is not this one's to give.
-        if super::held::noted_claim(super::held::Kind::PtyUnit, &minor.to_le_bytes(), || format!("the ptmx replica {}", ptmx_get_name(minor))) {
-            return Got::None;
-        }
         let tty = new_tty(PTMX_DRIVER, minor);
         // The replica's node: /dev/ttysNNN, root's, group tty, 0620.
         s.list[m] = Some(Slot { tty, open: pf::OPEN_M, node: Some(PtsNode { uid: UID_ROOT, gid: GID_TTY, mode: 0o620 }) });
@@ -318,9 +402,10 @@ pub fn ptmx_free_ioctl(minor: u32, open_flag: u32) -> i32 {
     let Some(slot) = s.list[m].as_mut() else { return -1 };
     slot.open &= !open_flag;
     if slot.open & (pf::OPEN_M | pf::OPEN_S) == 0 {
-        s.list[m] = None;
+        if let Some(gone) = s.list[m].take() {
+            gone.tty.free_system_queues();
+        }
         s.free += 1;
-        super::held::let_go_mine(super::held::Kind::PtyUnit, &minor.to_le_bytes());
     }
     0
 }
@@ -333,20 +418,12 @@ pub fn ptmx_get_name(minor: u32) -> String {
 /// The replicas' nodes that exist: their minors and attributes, for
 /// devfs.
 pub fn pts_nodes() -> Vec<(u32, PtsNode)> {
-    // Those of other processes of the page are in their memories.
-    if let Some(h) = (super::held::me() > 0).then(|| super::held::any_elsewhere(super::held::Kind::PtyUnit, super::held::me())).flatten() {
-        super::note_unimplemented(format!("the ptmx replicas' nodes in /dev, some of which process {h} of the page holds: in the page each process has its own copy of them, not the system's"));
-    }
     state().list.iter().enumerate().filter_map(|(i, e)| e.as_ref().and_then(|s| s.node.map(|n| (i as u32, n)))).collect()
 }
 
 /// The replica node of `minor`, if it exists.
 pub fn pts_node(minor: u32) -> Option<PtsNode> {
-    let n = state().list.get(minor as usize).and_then(|e| e.as_ref()).and_then(|s| s.node);
-    if n.is_none() {
-        super::held::noted_elsewhere(super::held::Kind::PtyUnit, &minor.to_le_bytes(), || format!("the ptmx replica {}", ptmx_get_name(minor)));
-    }
-    n
+    state().list.get(minor as usize).and_then(|e| e.as_ref()).and_then(|s| s.node)
 }
 
 /// `_devfs_setattr(pt_devhandle, mode, uid, gid)`: the pty's node set,

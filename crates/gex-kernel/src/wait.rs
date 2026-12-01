@@ -70,6 +70,16 @@ pub fn chain(from: u32, to: u32) {
     }
 }
 
+/// Free queue `id`, the system's object it belonged to gone (one no copy
+/// frees: [`Queue::shared`]).
+pub fn free_id(id: u32) {
+    if id != 0 {
+        if let Some(h) = HOOKS.get() {
+            (h.free)(id);
+        }
+    }
+}
+
 /// Undo a [`chain`].
 pub fn unchain(from: u32, to: u32) {
     if from != 0 && to != 0 {
@@ -80,13 +90,33 @@ pub fn unchain(from: u32, to: u32) {
 }
 
 /// One object's wait queue, freed with the object. It also counts its
-/// wakeups ([`Queue::wakes`]), with a host's queues or without.
+/// wakeups ([`Queue::wakes`]), with a host's queues or without. A queue
+/// one process took up of an object another made ([`Queue::shared`]) is
+/// not this copy's to free.
 #[derive(Debug)]
-pub struct Queue(u32, std::sync::atomic::AtomicU64);
+pub struct Queue(u32, std::sync::atomic::AtomicU64, bool);
 
 impl Queue {
     pub fn new() -> Queue {
-        Queue(HOOKS.get().map_or(0, |h| (h.new)()), std::sync::atomic::AtomicU64::new(0))
+        Queue(HOOKS.get().map_or(0, |h| (h.new)()), std::sync::atomic::AtomicU64::new(0), true)
+    }
+
+    /// The queue numbered `id`, which the system's object it belongs to
+    /// keeps, with `wakes` wakeups so far: this copy does not free it.
+    pub fn shared(id: u32, wakes: u64) -> Queue {
+        Queue(id, std::sync::atomic::AtomicU64::new(wakes), false)
+    }
+
+    /// Whether the system's object keeps it, not this copy
+    /// ([`Queue::shared`], [`Queue::disown`]).
+    pub fn is_shared(&self) -> bool {
+        !self.2
+    }
+
+    /// This copy no longer frees its queue: the object's queue is the
+    /// system's, which frees it with the object ([`free_id`]).
+    pub fn disown(&mut self) {
+        self.2 = false;
     }
 
     /// How many times the object has been notified: an edge-triggered epoll
@@ -117,7 +147,7 @@ impl Default for Queue {
 
 impl Drop for Queue {
     fn drop(&mut self) {
-        if self.0 != 0 {
+        if self.0 != 0 && self.2 {
             if let Some(h) = HOOKS.get() {
                 (h.free)(self.0);
             }

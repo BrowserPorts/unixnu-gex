@@ -380,6 +380,33 @@ pub struct Detached {
     cc: usize,
 }
 
+/// A list as another process of the page takes it up
+/// (the system's terminals lent whole): its buffer, its quote bits, its first and last
+/// positions and its count, as they are.
+impl Clist {
+    pub(crate) fn put(&self, p: &mut super::ipc::wire::Put) {
+        p.bytes(&self.cs);
+        p.opt(self.cq.as_deref(), |p, q| p.bytes(q));
+        p.opt(self.cf, |p, i| p.len(i));
+        p.opt(self.cl, |p, i| p.len(i));
+        p.len(self.cc);
+    }
+
+    pub(crate) fn get(g: &mut super::ipc::wire::Get<'_>) -> Result<Clist, super::ipc::wire::Bad> {
+        let cs = g.bytes()?;
+        let cq = g.opt(|g| g.bytes())?;
+        // (Positions and a count, not a collection's: any size.)
+        let at = |g: &mut super::ipc::wire::Get<'_>| g.u64().map(|v| v as usize);
+        let (cf, cl, cc) = (g.opt(at)?, g.opt(at)?, at(g)?);
+        let n = cs.len();
+        let fits = |i: Option<usize>| i.is_none_or(|i| i < n);
+        if cq.as_ref().is_some_and(|q| q.len() != n.div_ceil(8)) || !fits(cf) || !fits(cl) || cc > n || cf.is_none() != (cc == 0) {
+            return Err(g.bad("a character list"));
+        }
+        Ok(Clist { cs, cq, cf, cl, cc })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

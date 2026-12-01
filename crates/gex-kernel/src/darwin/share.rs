@@ -742,6 +742,9 @@ pub enum Whole {
     Mounts = 2,
     /// The disks' opens ([`super::dkopen`]).
     Disks = 3,
+    /// The terminals, the ptys' tables and the sessions' terminal state
+    /// ([`super::ttyshare`]).
+    Ttys = 4,
 }
 
 impl Whole {
@@ -751,6 +754,7 @@ impl Whole {
             1 => Some(Whole::Personas),
             2 => Some(Whole::Mounts),
             3 => Some(Whole::Disks),
+            4 => Some(Whole::Ttys),
             _ => None,
         }
     }
@@ -761,6 +765,7 @@ impl Whole {
             Whole::Personas => "the persona registry",
             Whole::Mounts => "the mount list",
             Whole::Disks => "the table of the disks' opens",
+            Whole::Ttys => "the system's terminals",
         }
     }
 }
@@ -806,7 +811,8 @@ pub(crate) fn whole_exited(pid: i32) -> bool {
     let b = super::persona::system_exited(pid);
     let c = super::mountlist::system_exited(pid);
     let d = super::dkopen::system_exited(pid);
-    a || b || c || d
+    let e = super::ttyshare::system_exited(pid);
+    a || b || c || d || e
 }
 
 /// The loss of what process `pid`'s kernel call changed of `what`, which
@@ -1146,6 +1152,7 @@ pub fn serve(op: u32, req: &[u8], out: &mut [u8]) -> i64 {
                 Whole::Personas => super::persona::system_take(pid, call, room),
                 Whole::Mounts => super::mountlist::system_take(pid, call, room),
                 Whole::Disks => super::dkopen::system_take(pid, call, room),
+                Whole::Ttys => super::ttyshare::system_take(pid, call, room),
             };
             match got {
                 Taking::Held => -11,
@@ -1168,6 +1175,7 @@ pub fn serve(op: u32, req: &[u8], out: &mut [u8]) -> i64 {
                 Whole::Personas => super::persona::system_put(pid, &req[5..]),
                 Whole::Mounts => super::mountlist::system_put(pid, &req[5..]),
                 Whole::Disks => super::dkopen::system_put(pid, &req[5..]),
+                Whole::Ttys => super::ttyshare::system_put(pid, &req[5..]),
             };
             match r {
                 Ok(()) => 0,

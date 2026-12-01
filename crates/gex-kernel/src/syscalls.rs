@@ -11819,10 +11819,21 @@ impl Kernel {
             // mount list first, the mounts they made among it.
             crate::darwin::mountlist::follow();
             self.darwin_take_system_mounts();
+            // The wakers of its threads the system's terminals carry.
+            crate::darwin::ttyshare::set_local(self.pid, &self.dtask.lock_wakes, &self.darwin_timer_bell());
         }
         self.vfs.enter_cwd(self.fs_of(me).get_call());
-        let out = self.syscall_inner(m, pc);
+        let out = {
+            // (the system's terminals reached in it held: ttyshare)
+            let _call = crate::darwin::ttyshare::Call::enter();
+            self.syscall_inner(m, pc)
+        };
         self.vfs.leave_cwd();
+        if self.darwin {
+            // The wakeups the call gave other processes' threads asleep on
+            // a terminal.
+            self.darwin_tty_send_wakes();
+        }
         if matches!(out, SyscallOutcome::SpawnProcess { .. } | SyscallOutcome::Exec { .. }) {
             // An `unshare` in the call may have given it its own.
             self.call_fs = Some(self.fs_of(me));

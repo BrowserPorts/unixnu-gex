@@ -22210,7 +22210,24 @@ pub extern "C" fn gex_trap_crash() {
 pub extern "C" fn gex_abandon(code: i32) {
     // No kernel lock: the end is claimed as `exit_process` claims it, and a
     // process already ending (or with a status) is left to that.
-    let Some(home) = sigs::home() else { return };
+    let Some(home) = sigs::home() else {
+        // A process that fell over in its start, before it had a home here
+        // (its exec's load, its joining of the system's state): the global
+        // kernel still has it, and what it took there (a table of the
+        // system's it holds whole, its record locks, its pipe and terminal
+        // ends) goes with its end, as a killed one's; its parent hears it.
+        let pid = my_pid();
+        // SAFETY: takes scalars and borrows nothing here.
+        unsafe {
+            if pid > 0 && k_present() != 0 && START_ENDED.swap(pid, std::sync::atomic::Ordering::AcqRel) != pid {
+                trace_line(&format!("[proc] abandon {pid}: the Worker stopped in its start\n"));
+                k_pipe_forget(pid);
+                k_pty_forget(pid);
+                k_exit(pid, code);
+            }
+        }
+        return;
+    };
     let pid = home.pid();
     if home.exit().status().is_some() || !home.exit().claim() {
         return;
@@ -22245,6 +22262,10 @@ pub extern "C" fn gex_abandon(code: i32) {
     home.procs().set_crash_unless_said(pid, b"\0gex could not run it on");
     publish_exit(pid, code);
 }
+
+/// The process [`gex_abandon`] ended in the global kernel before it had a
+/// home here: once.
+static START_ENDED: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 
 /// Make this process's exit visible to its parent (`wait4`, `waitid`,
 /// `SIGCHLD`), after everything it wrote has reached the host. Output from

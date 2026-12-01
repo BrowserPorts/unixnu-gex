@@ -1252,6 +1252,9 @@ impl Kernel {
     /// The process notes the process's EVFILT_PROC knotes were sent: each
     /// knote told; whether any was.
     pub(crate) fn darwin_proc_knotes(&mut self) -> bool {
+        // (in the page, the notes the global kernel left for this process
+        // first, which its listeners put in its inbox)
+        crate::procnote::take_inbox();
         let notes = std::mem::take(&mut *self.dtask.kevents.proc_inbox.lock().unwrap_or_else(|e| e.into_inner()));
         for &(n, hint, detail) in &notes {
             if self.knote_exists(n) {

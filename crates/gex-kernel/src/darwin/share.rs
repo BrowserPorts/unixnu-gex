@@ -924,6 +924,8 @@ pub enum Counter {
     /// `voucher_activity_id`: a call takes up to
     /// `MACH_ACTIVITY_ID_COUNT_MAX` ids at once ([`next_n`]).
     ActivityId = 7,
+    /// A sandbox's id ([`super::super::sandboxes::Sandbox::id`]).
+    SandboxId = 8,
 }
 
 impl Counter {
@@ -937,6 +939,7 @@ impl Counter {
             5 => Counter::DevIno,
             6 => Counter::Quiesce,
             7 => Counter::ActivityId,
+            8 => Counter::SandboxId,
             _ => return None,
         })
     }
@@ -946,6 +949,7 @@ impl Counter {
     fn local(self, n: u32) -> u64 {
         match self {
             Counter::ActivityId => super::mach::local_activity_ids(n),
+            Counter::SandboxId => super::sandboxes::local_next_id(),
             Counter::Uniqueid => super::local_next_uniqueid(),
             Counter::TaskUniqueid => super::local_next_task_uniqueid(),
             Counter::ThreadId => super::local_next_thread_id(),

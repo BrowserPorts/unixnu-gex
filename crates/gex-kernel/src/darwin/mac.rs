@@ -359,11 +359,12 @@ impl KernelFacts<'_> {
             2 => pgrp(self.k, t) == pgrp(self.k, me),
             3 => pgrp(self.k, t) != pgrp(self.k, me),
             4 => self.k.procs.ppid(t) == me,
-            // The target's credential's sandbox is the very one.
+            // The target's credential's sandbox is the very one (by its
+            // id, which every process of the page knows it by).
             5 => {
                 let theirs = if t == me { self.k.darwin_sandbox() } else { self.k.darwin_proc_find(t).and_then(|p| super::sandboxes::of(&p.sandbox)) };
                 match (theirs, self.sb) {
-                    (Some(a), Some(b)) => std::ptr::eq(Arc::as_ptr(&a), b),
+                    (Some(a), Some(b)) => a.id == b.id,
                     (None, None) => true,
                     _ => false,
                 }

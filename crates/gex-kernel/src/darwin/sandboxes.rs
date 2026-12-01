@@ -257,6 +257,10 @@ pub struct Extension {
 /// A sandbox (`struct sandbox`).
 #[derive(Debug)]
 pub struct Sandbox {
+    /// Which sandbox it is, the system's: what tells it from another of
+    /// the same profile (natively, its address), kept by every credential
+    /// that holds it, in every process of the page ([`next_id`]).
+    pub id: u64,
     /// Its profile (`sb[0]`) and the protobox profile stacked under it
     /// (`sb[8]`), which decides what the profile defers (flag 10).
     pub profile: ProfileRef,
@@ -369,6 +373,7 @@ impl ProfileRef {
 impl Sandbox {
     /// The sandbox, in bytes, for another process of the system.
     pub fn put(&self, p: &mut super::ipc::wire::Put) {
+        p.u64(self.id);
         self.profile.put(p);
         p.opt(self.protobox, |p, r| r.put(p));
         p.bool(self.flag_3b);
@@ -389,6 +394,7 @@ impl Sandbox {
 
     /// The sandbox [`Sandbox::put`] put.
     pub fn get(g: &mut super::ipc::wire::Get<'_>) -> Result<Sandbox, super::ipc::wire::Bad> {
+        let id = g.u64()?;
         let profile = ProfileRef::get(g)?;
         let protobox = g.opt(ProfileRef::get)?;
         let (flag_3b, container_expected) = (g.bool()?, g.bool()?);
@@ -409,7 +415,7 @@ impl Sandbox {
                 Ok(sandbox::mask_of(b))
             })?;
         }
-        Ok(Sandbox { profile, protobox, flag_3b, container_expected, container, extensions, masks })
+        Ok(Sandbox { id, profile, protobox, flag_3b, container_expected, container, extensions, masks })
     }
 
     /// `0x...a0f1d0`: a sandbox of `profile`. A profile with flag bit 2
@@ -429,7 +435,7 @@ impl Sandbox {
             let own = &profile.masks()[i];
             combine(own.defer, own.mask.as_ref(), stacked.and_then(|p| p.masks()[i].mask.as_ref()), plat[i].as_ref())
         });
-        Ok(Sandbox { profile, protobox: stacked, flag_3b: false, container_expected: false, container: None, extensions: Vec::new(), masks })
+        Ok(Sandbox { id: next_id(), profile, protobox: stacked, flag_3b: false, container_expected: false, container: None, extensions: Vec::new(), masks })
     }
 
     /// Its profile is the protobox collection's.
@@ -443,6 +449,18 @@ impl Sandbox {
 pub type Label = Arc<Mutex<Option<Arc<Sandbox>>>>;
 
 /// The label's sandbox.
+/// A new sandbox's id: the system's next (the global kernel's in the
+/// page).
+fn next_id() -> u64 {
+    super::share::next(super::share::Counter::SandboxId).unwrap_or_else(local_next_id)
+}
+
+/// This kernel's own next sandbox id.
+pub(crate) fn local_next_id() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 pub fn of(l: &Label) -> Option<Arc<Sandbox>> {
     l.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
@@ -1078,6 +1096,7 @@ mod tests {
         let profile = ProfileRef { set: Set::Builtin, index: b.profiles.len() - 1 };
         let protobox = Some(ProfileRef { set: Set::Protobox, index: pb.profiles.len() - 1 });
         let sb = Sandbox {
+            id: 77,
             profile,
             protobox,
             flag_3b: true,

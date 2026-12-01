@@ -1374,6 +1374,34 @@ impl Kernel {
             next += n;
         }
         let Some(region) = self.darwin_shared_region.as_ref().map(|r| Arc::clone(r.region())) else { return Err(Errno::EINVAL) };
+        // In the page, the system's region held while this maps into it,
+        // what another process mapped taken up first (and put in this
+        // task's memory, as its nested map would show it).
+        let mut hold = if region.env.driverkit {
+            if super::share::remote().is_some() {
+                self.darwin_unimplemented("a driver's shared region in the page: the system's (the region of the IMGPF_DRIVER environment, each process's own here)".into());
+            }
+            RegionHold(None)
+        } else {
+            RegionHold::take("shared_region_map_and_slide_2_np")
+        };
+        if let Some(b) = hold.bytes().map(<[u8]>::to_vec) {
+            let empty = region.contents().first_mapping.is_none();
+            if let Err(why) = self.darwin_region_take_up(&region, &b) {
+                self.darwin_unimplemented(why);
+                return Err(kr_errno(kr::FAILURE));
+            }
+            if empty && region.contents().first_mapping.is_some() {
+                let c = region.contents();
+                for mp in &c.mappings {
+                    if let Err(why) = install(&self.mem, m, &c, mp) {
+                        drop(c);
+                        self.darwin_unimplemented(why);
+                        break;
+                    }
+                }
+            }
+        }
         // The region's root directory and the process's: both the root
         // vnode's here (no chroot).
         for srf in srfs.iter_mut() {
@@ -1414,6 +1442,7 @@ impl Kernel {
             self.darwin_unimplemented(p);
         }
         if k == kr::SUCCESS {
+            hold.update(&region.contents());
             // (P_NOSHLIB, which this would clear, is set nowhere.)
             self.darwin_shared_region_reach_holders(&region);
             return Ok(0);
@@ -1571,9 +1600,311 @@ fn mapping_flags(head: &[u8], i: usize) -> u64 {
     head.get(o..o + 8).map_or(0, |b| u64::from_le_bytes(b.try_into().unwrap()))
 }
 
+// The system's region in the page.
+//
+// XNU has one region per environment for the system: what the first dyld
+// maps into it (launchd's, at boot), every task that enters it later sees.
+// In the page each process is a kernel of its own, so the region's contents
+// are the global kernel's ([`super::share::Whole::Region`]): a dyld's map
+// takes them for as long as it maps (so that only one maps an empty
+// region), and gives them back with what it mapped; a process entering the
+// region at its start takes up what is there, its own copy of the same
+// mappings made of the same files (each opened here, its code signature
+// added as the mapping dyld added it, [`Kernel::darwin_boot_preflight`]).
+// Natively the region is this kernel's own, and none of this does anything.
+
+/// The system's default arm64 region (not a driver's), as the global kernel
+/// keeps it: the bytes the last holder gave back (none while no process has
+/// mapped it) and who holds them.
+struct SystemRegion {
+    bytes: Vec<u8>,
+    taken: Option<(i32, String)>,
+}
+
+static SYSTEM_REGION: Mutex<SystemRegion> = Mutex::new(SystemRegion { bytes: Vec::new(), taken: None });
+
+fn system_region() -> MutexGuard<'static, SystemRegion> {
+    SYSTEM_REGION.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A process of the page takes the system's region, in its kernel call
+/// `call`, with `room` bytes for it.
+pub(crate) fn system_take(pid: i32, call: String, room: usize) -> super::share::Taking {
+    use super::share::Taking;
+    let mut s = system_region();
+    if s.taken.is_some() {
+        return Taking::Held;
+    }
+    if s.bytes.len() > room {
+        return Taking::Long(s.bytes.len());
+    }
+    s.taken = Some((pid, call));
+    Taking::Got(s.bytes.clone())
+}
+
+/// Its holder gives it back. `EINVAL` from a process that does not hold it.
+pub(crate) fn system_put(pid: i32, b: &[u8]) -> Result<(), i64> {
+    let mut s = system_region();
+    if !s.taken.as_ref().is_some_and(|(p, _)| *p == pid) {
+        return Err(22);
+    }
+    s.bytes = b.to_vec();
+    s.taken = None;
+    Ok(())
+}
+
+/// Process `pid` of the page has exited: the region, if it held it, as it
+/// was last given back, the loss recorded. Whether it held it.
+pub(crate) fn system_exited(pid: i32) -> bool {
+    let mut s = system_region();
+    if !s.taken.as_ref().is_some_and(|(p, _)| *p == pid) {
+        return false;
+    }
+    let (_, call) = s.taken.take().expect("held");
+    drop(s);
+    super::share::note_lost(pid, &super::share::lost_in_call(pid, "the system's shared region", &call));
+    true
+}
+
+/// The reference the system's region has from the process that mapped it
+/// (launchd holds the region it mapped at boot for as long as it runs),
+/// which in the page is another process's: held here for it.
+static SYSTEM_REF: Mutex<Option<RegionRef>> = Mutex::new(None);
+
+/// A region's contents as the global kernel keeps them: its slide, first
+/// mapping and UUID, its files (each by its path and inode number), and
+/// its map's entries.
+fn put_contents(c: &Contents) -> Vec<u8> {
+    use super::ipc::wire::Put;
+    let mut p = Put(Vec::new());
+    p.u32(c.slide);
+    p.opt(c.first_mapping, |p, o| p.u64(o));
+    p.opt(c.uuid.as_ref(), |p, u| p.bytes(u));
+    p.len(c.files.len());
+    for f in &c.files {
+        p.bytes(f.path.as_bytes());
+        p.u64(f.vnode.1);
+    }
+    p.len(c.mappings.len());
+    for m in &c.mappings {
+        p.u64(m.address);
+        p.u64(m.size);
+        p.u32(m.init_prot);
+        p.u32(m.max_prot);
+        match &m.source {
+            Source::File { file, offset } => {
+                p.u8(0);
+                p.u64(*file as u64);
+                p.u64(*offset);
+            }
+            Source::Data(d) => {
+                p.u8(1);
+                p.bytes(d);
+            }
+            Source::Zero => p.u8(2),
+        }
+        p.opt(m.slide.as_ref(), |p, s| p.bytes(s));
+    }
+    p.0
+}
+
+/// What [`put_contents`] gave: the contents but their files, which are
+/// given by path and inode number.
+struct GotContents {
+    slide: u32,
+    first_mapping: Option<u64>,
+    uuid: Option<[u8; 16]>,
+    files: Vec<(String, u64)>,
+    mappings: Vec<Mapping>,
+}
+
+fn get_contents(b: &[u8]) -> Result<GotContents, super::ipc::wire::Bad> {
+    use super::ipc::wire::Get;
+    let g = &mut Get::new(b);
+    let slide = g.u32()?;
+    let first_mapping = g.opt(|g| g.u64())?;
+    let uuid = match g.opt(|g| g.bytes())? {
+        Some(u) => Some(<[u8; 16]>::try_from(u.as_slice()).map_err(|_| g.bad("a shared region's UUID"))?),
+        None => None,
+    };
+    let mut files = Vec::new();
+    for _ in 0..g.len()? {
+        let path = String::from_utf8(g.bytes()?).map_err(|_| g.bad("a shared region file's path in UTF-8"))?;
+        files.push((path, g.u64()?));
+    }
+    let mut mappings = Vec::new();
+    for _ in 0..g.len()? {
+        let (address, size, init_prot, max_prot) = (g.u64()?, g.u64()?, g.u32()?, g.u32()?);
+        let source = match g.u8()? {
+            0 => {
+                let file = usize::try_from(g.u64()?).map_err(|_| g.bad("a shared region mapping's file"))?;
+                if file >= files.len() {
+                    return Err(g.bad("a shared region mapping's file"));
+                }
+                Source::File { file, offset: g.u64()? }
+            }
+            1 => Source::Data(Arc::new(g.bytes()?)),
+            2 => Source::Zero,
+            _ => return Err(g.bad("a shared region mapping's source")),
+        };
+        let slide = g.opt(|g| g.bytes())?.map(Arc::new);
+        mappings.push(Mapping { address, size, source, init_prot, max_prot, slide });
+    }
+    if !g.done() {
+        return Err(g.bad("the end of a shared region's contents"));
+    }
+    Ok(GotContents { slide, first_mapping, uuid, files, mappings })
+}
+
+/// A hold of the system's region in the page: given back when it goes, as
+/// it was taken unless [`RegionHold::update`] gave it what changed.
+struct RegionHold(Option<Vec<u8>>);
+
+impl RegionHold {
+    /// The system's region taken for this process's call `call`; nothing
+    /// natively.
+    fn take(call: &str) -> RegionHold {
+        RegionHold(super::share::take_whole(super::share::Whole::Region, call))
+    }
+
+    /// What it holds: none natively.
+    fn bytes(&self) -> Option<&[u8]> {
+        self.0.as_deref()
+    }
+
+    fn update(&mut self, c: &Contents) {
+        if self.0.is_some() {
+            self.0 = Some(put_contents(c));
+        }
+    }
+}
+
+impl Drop for RegionHold {
+    fn drop(&mut self) {
+        if let Some(b) = self.0.take() {
+            super::share::give_whole(super::share::Whole::Region, &b);
+        }
+    }
+}
+
+impl Kernel {
+    /// The system's region as another process of the page gave it (`b`)
+    /// taken up into `region`, the system's default arm64 one, while it is
+    /// empty here: each of its files opened as the dyld that mapped it
+    /// preflighted it, its code signature added, its inode the one mapped.
+    fn darwin_region_take_up(&mut self, region: &SharedRegion, b: &[u8]) -> Result<(), String> {
+        if b.is_empty() || region.contents().first_mapping.is_some() {
+            return Ok(());
+        }
+        let got = get_contents(b).map_err(|e| format!("the system's shared region: {e:?}"))?;
+        let mut files = Vec::with_capacity(got.files.len());
+        for (path, ino) in &got.files {
+            let (p, _) = self.darwin_boot_preflight(path)?;
+            if p.file.vnode.1 != *ino {
+                return Err(format!("{path}: inode {} here, the system's region mapped inode {ino}", p.file.vnode.1));
+            }
+            files.push(p.file);
+        }
+        let vnodes: Vec<(u64, u64)> = files.iter().map(|f| f.vnode).collect();
+        {
+            let mut c = region.contents();
+            c.slide = got.slide;
+            c.first_mapping = got.first_mapping;
+            c.uuid = got.uuid;
+            c.files = files;
+            c.mappings = got.mappings;
+        }
+        let mut sd = SHARED_DYLD.lock().unwrap_or_else(|e| e.into_inner());
+        for v in vnodes {
+            if !sd.contains(&v) {
+                sd.push(v);
+            }
+        }
+        Ok(())
+    }
+
+    /// A process of the page about to enter its region at its start: the
+    /// system's default arm64 region as it is, taken up here. While no
+    /// process has mapped it, a system launchd boots ([`super::kern::BootState::Kernel`])
+    /// leaves it empty, for its dyld or the first after it to map; with pid
+    /// 1 the page kernel's own, the region the boot's launchd mapped
+    /// ([`Kernel::darwin_boot_shared_region`], the cache at `dir`, `main`)
+    /// is made here, and given back as the system's.
+    pub fn darwin_page_shared_region(&mut self, dir: &str, main: &str) -> Result<(), String> {
+        let mut hold = RegionHold::take("exec");
+        let Some(b) = hold.bytes().map(<[u8]>::to_vec) else { return self.darwin_boot_shared_region(dir, main) };
+        if b.is_empty() {
+            if super::kern::boot_state() == super::kern::BootState::Kernel {
+                return Ok(());
+            }
+            self.darwin_boot_shared_region(dir, main)?;
+            let held = STAND_IN.lock().unwrap_or_else(|e| e.into_inner()).first().map(|r| Arc::clone(r.region()));
+            if let Some(r) = held {
+                hold.update(&r.contents());
+            }
+            return Ok(());
+        }
+        let Some(r) = lookup(Env::arm64(false), None) else { return Err("no shared region for arm64".into()) };
+        self.darwin_region_take_up(r.region(), &b)?;
+        *SYSTEM_REF.lock().unwrap_or_else(|e| e.into_inner()) = Some(r);
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_region_goes_through_the_bytes_but_its_files() {
+        let c = Contents {
+            slide: 0x8000,
+            first_mapping: Some(0x4000),
+            files: Vec::new(),
+            mappings: vec![
+                Mapping { address: BASE + 0x4000, size: 0x4000, source: Source::Data(Arc::new(vec![7; 0x4000])), init_prot: prot::READ, max_prot: prot::READ, slide: None },
+                Mapping { address: BASE + 0x8000, size: 0x8000, source: Source::Zero, init_prot: prot::READ | prot::WRITE, max_prot: prot::ALL, slide: Some(Arc::new(vec![3, 0, 0, 0])) },
+            ],
+            uuid: Some([9; 16]),
+        };
+        let g = get_contents(&put_contents(&c)).unwrap();
+        assert_eq!((g.slide, g.first_mapping, g.uuid, g.files.len()), (0x8000, Some(0x4000), Some([9; 16]), 0));
+        assert_eq!(g.mappings.len(), 2);
+        assert!(matches!(&g.mappings[0].source, Source::Data(d) if d.len() == 0x4000 && d[0] == 7));
+        assert!(matches!(g.mappings[1].source, Source::Zero));
+        assert_eq!(g.mappings[1].slide.as_deref().map(Vec::as_slice), Some(&[3u8, 0, 0, 0][..]));
+        assert_eq!((g.mappings[1].address, g.mappings[1].size, g.mappings[1].init_prot, g.mappings[1].max_prot), (BASE + 0x8000, 0x8000, prot::READ | prot::WRITE, prot::ALL));
+        assert!(get_contents(&put_contents(&Contents::default())).is_ok());
+        // A mapping of a file the region does not name is a broken system.
+        let mut p = super::super::ipc::wire::Put(Vec::new());
+        p.u32(0);
+        p.opt(None::<u64>, |p, o| p.u64(o));
+        p.opt(None::<&[u8]>, |p, u| p.bytes(u));
+        p.len(0);
+        p.len(1);
+        p.u64(BASE);
+        p.u64(0x4000);
+        p.u32(prot::READ);
+        p.u32(prot::READ);
+        p.u8(0);
+        p.u64(0);
+        p.u64(0);
+        p.opt(None::<&[u8]>, |p, s| p.bytes(s));
+        assert!(get_contents(&p.0).is_err());
+    }
+
+    #[test]
+    fn the_system_region_is_held_by_one() {
+        use super::super::share::Taking;
+        assert!(matches!(system_take(5, "exec".into(), 1024), Taking::Got(b) if b.is_empty()));
+        assert!(matches!(system_take(6, "exec".into(), 1024), Taking::Held));
+        assert_eq!(system_put(6, b"x"), Err(22));
+        assert_eq!(system_put(5, b"region"), Ok(()));
+        assert!(matches!(system_take(6, "exec".into(), 2), Taking::Long(6)));
+        assert!(matches!(system_take(6, "exec".into(), 1024), Taking::Got(b) if b == b"region"));
+        assert!(system_exited(6));
+        assert!(!system_exited(6));
+    }
 
     #[test]
     fn the_slide_is_on_a_16k_boundary_below_the_maximum() {

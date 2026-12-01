@@ -311,18 +311,25 @@ fn start(h: &mut Host, path: &str, argv: &[String], envp: &[String]) -> Result<u
         h.kernel.darwin_unimplemented(format!("an LC_UNIXTHREAD that names its stack ({sp:#x}, load_threadstack's custom stack): the default stack is made instead"));
     }
     // Its shared region, as it enters it at exec (`vm_map_exec`), as dyld
-    // left it. Where pid 1 is the page kernel's own, as with gexc's virtual
-    // init, the boot's region holds the cache launchd's dyld mapped into it
-    // at boot: the OS cryptex's, from its graft (darwin::CACHE_PATH, whose
-    // trust cache the boot's grafts loaded), for a program with dyld (gexc
-    // maps no cache for a static one). In the page each process holds its
-    // own copy of the system's region, made of the same files at the
-    // system's one slide; a posix_spawn's child too. launchd itself, pid 1,
-    // finds its region empty and its dyld maps the cache.
+    // left it: the system's, whose contents the global kernel keeps, of
+    // which each process holds its own copy, made of the same files at the
+    // same slide (a posix_spawn's child too). Where a system launchd boots,
+    // what its dyld mapped; where pid 1 is the page kernel's own, as with
+    // gexc's virtual init, the region the boot's launchd mapped, made by
+    // the first process that needs it: the OS cryptex's cache, from its
+    // graft (darwin::CACHE_PATH, whose trust cache the boot's grafts
+    // loaded), for a program with dyld (gexc maps no cache for a static
+    // one). launchd itself, pid 1, finds its region empty and its dyld maps
+    // the cache.
     if img.program.interp.is_some() && !init {
         let (dir, main) = darwin::CACHE_PATH.rsplit_once('/').expect("the shared cache's path");
         let t0 = now_ns();
-        h.kernel.darwin_boot_shared_region(dir, main).map_err(|e| load(format!("the boot's shared region: {e}")))?;
+        // Its cache is a file of the system: of the mounts launchd made at
+        // boot (the OS cryptex's graft, bound on /System/Cryptexes/OS), which
+        // this process takes up first, as a call's entry would.
+        h.kernel.vfs.refresh();
+        h.kernel.darwin_follow_system_mounts();
+        h.kernel.darwin_page_shared_region(dir, main).map_err(|e| load(format!("the boot's shared region: {e}")))?;
         if h.kernel.trace {
             warn_line(&format!("[gex:{}] the boot's shared region mapped in {} ms\n", h.kernel.pid, (now_ns() - t0) / 1_000_000));
         }

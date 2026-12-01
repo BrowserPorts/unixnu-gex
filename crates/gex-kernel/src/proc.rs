@@ -1979,8 +1979,10 @@ impl ProcTable {
                         }
                     }
                     let parent = t.procs.iter_mut().find(|p| p.pid == ppid).expect("the parent");
+                    // (its wait status: `status` is an exit code where the
+                    // table's statuses are, the page kernel's)
                     if ppid != INIT_PID {
-                        parent.child_end = Some(ChildEnd { pid, status, uid, xhighbits, stopped: false });
+                        parent.child_end = Some(ChildEnd { pid, status: word, uid, xhighbits, stopped: false });
                     }
                     parent.pending.fetch_or(1u64 << (SIGCHLD - 1), Ordering::AcqRel);
                     SIGNAL_SEQ.fetch_add(1, Ordering::Release);
@@ -2377,6 +2379,21 @@ impl ProcTable {
         found
     }
 
+    /// In a table that is really somewhere else, process `pid`'s uid and
+    /// `p_nice`: this process's own as its table has them, another's as
+    /// its record says (a process with no record, not a Darwin one, has
+    /// the system table's); none for one gone since the list was read.
+    fn uid_nice_of(&self, pid: i32) -> Option<(u32, i32)> {
+        if let Some(own) = self.lock().procs.iter().find(|p| p.pid == pid).map(|p| (p.uid, p.nice)) {
+            return Some(own);
+        }
+        let facts = crate::darwin::share::record_get(pid).and_then(|(b, _)| crate::darwin::procinfo::Public::of_record(pid, &b).ok()).and_then(|p| p.table);
+        match facts {
+            Some(f) => Some((f.uid, f.nice)),
+            None => crate::darwin::share::uid_nice(pid),
+        }
+    }
+
     /// Another Darwin process's `what`, which a table that is really
     /// somewhere else does not hold: in the page it is in that process's
     /// own memory, not the system's (noted, reported at the call's end).
@@ -2412,18 +2429,6 @@ impl ProcTable {
         found
     }
 
-    /// In a table that is really somewhere else, a walk of `what` while
-    /// another Darwin process of the page is there: noted, its entry being
-    /// the global kernel's table's.
-    fn note_others(&self, what: &str) {
-        if self.remote.is_none() {
-            return;
-        }
-        let me = crate::darwin::held::me();
-        if let Some(other) = crate::darwin::held::any_elsewhere(crate::darwin::held::Kind::Process, me) {
-            crate::darwin::note_unimplemented(format!("{what} with process {other} of the page among them, whose entry is the global kernel's table's"));
-        }
-    }
 
     /// Every process in `proc_listpids`' order: the live ones, the latest
     /// made first, then the zombies, the latest first: (pid, ppid, pgid,
@@ -2498,17 +2503,28 @@ impl ProcTable {
         live.then_some((p.uid, p.nice))
     }
 
-    /// Set `pid`'s `p_nice`.
+    /// Set `pid`'s `p_nice`: in a table that is really somewhere else, the
+    /// system's too, which its children's take it from (`forkproc`).
     pub fn set_nice(&self, pid: i32, n: i32) {
         if let Some(p) = self.lock().procs.iter_mut().find(|p| p.pid == pid) {
             p.nice = n;
+        }
+        if self.remote.is_some() {
+            crate::darwin::share::set_nice(pid, n);
         }
     }
 
     /// The members of group `pgid` (zombies too, as `PGMEMBERS_FOREACH`
     /// walks them), or of none: (pid, uid, nice, live).
     pub fn pgrp_members(&self, pgid: i32) -> Vec<(i32, u32, i32, bool)> {
-        self.note_others("a process group's members (PGMEMBERS_FOREACH)");
+        // A table that is really somewhere else: the system's list, each
+        // member's uid and nice as its record has them.
+        if self.remote.is_some() {
+            return crate::darwin::share::proc_list().into_iter().filter(|&(_, _, g, _)| g == pgid).filter_map(|(pid, _, _, zombie)| {
+                let (uid, nice) = self.uid_nice_of(pid)?;
+                Some((pid, uid, nice, !zombie))
+            }).collect();
+        }
         self.lock()
             .procs
             .iter()
@@ -2519,7 +2535,12 @@ impl ProcTable {
 
     /// Every live process (`allproc`): (pid, uid, nice).
     pub fn all_live(&self) -> Vec<(i32, u32, i32)> {
-        self.note_others("every live process (proc_iterate)");
+        if self.remote.is_some() {
+            return crate::darwin::share::proc_list().into_iter().filter(|&(.., zombie)| !zombie).filter_map(|(pid, ..)| {
+                let (uid, nice) = self.uid_nice_of(pid)?;
+                Some((pid, uid, nice))
+            }).collect();
+        }
         self.lock()
             .procs
             .iter()
@@ -2999,12 +3020,24 @@ impl ProcTable {
     /// `pid`'s `p_lflag` termination bits ([`ProcTable::jetsam_kill`]),
     /// a zombie's too.
     pub fn lterm(&self, pid: i32) -> u32 {
-        self.lock().procs.iter().find(|p| p.pid == pid).map_or(0, |p| p.lterm)
+        let own = self.lock().procs.iter().find(|p| p.pid == pid).map(|p| p.lterm);
+        // Another process's, in a table that is really somewhere else: the
+        // system's.
+        match own {
+            None if self.remote.is_some() => crate::darwin::share::lterm(pid),
+            own => own.unwrap_or(0),
+        }
     }
 
     /// Darwin's `p_xstat` for `pid` once it has ended, until it is reaped.
     pub fn xstat(&self, pid: i32) -> Option<u32> {
-        let (cell, x) = self.lock().procs.iter().find(|p| p.pid == pid).map(|p| (Arc::clone(&p.child.status), p.xstat))?;
+        let own = self.lock().procs.iter().find(|p| p.pid == pid).map(|p| (Arc::clone(&p.child.status), p.xstat));
+        // Another process's, in a table that is really somewhere else: the
+        // system's.
+        if own.is_none() && self.remote.is_some() {
+            return crate::darwin::share::xstat(pid);
+        }
+        let (cell, x) = own?;
         let ended = cell.lock().map(|s| s.is_some()).unwrap_or(false);
         ended.then_some(x)
     }
@@ -3017,9 +3050,13 @@ impl ProcTable {
             let Some(p) = t.procs.iter().find(|p| p.pid == pid) else { return 0 };
             (p.lterm, p.darwin.clone())
         };
+        // (a process of the page's: its record as it last gave it, the
+        // global kernel's)
         let csflags = record
             .and_then(|r| r.downcast::<crate::darwin::procinfo::Public>().ok())
-            .map_or(0, |p| p.csflags.load(Ordering::Acquire));
+            .map(|p| p.csflags.load(Ordering::Acquire))
+            .or_else(|| crate::darwin::share::record_csflags(pid))
+            .unwrap_or(0);
         crate::darwin::procinfo::exit_detail(lterm, csflags)
     }
 
@@ -3027,6 +3064,12 @@ impl ProcTable {
     /// `P_NOCLDSTOP`, its record of the stop (`si_status` as given) and a
     /// SIGCHLD the kernel posts.
     pub fn stopped_to_parent(&self, pid: i32, si_status: i32, uid: u32) {
+        // A table that is really somewhere else: the system's, where the
+        // parent's record and pending signals are.
+        if self.remote.is_some() {
+            crate::darwin::share::stopped_to_parent(pid, si_status, uid);
+            return;
+        }
         let ppid = {
             let mut t = self.lock();
             let Some(ppid) = t.procs.iter().find(|p| p.pid == pid).map(|p| p.ppid) else { return };
@@ -3230,7 +3273,10 @@ impl ProcTable {
     /// What a Darwin process ending will say of itself: the value it gave
     /// `exit()` (whose top byte is `p_xhighbits`) and its real uid.
     pub fn set_end(&self, pid: i32, rval: u32, uid: u32) {
+        // A table that is really somewhere else: the system's, whose
+        // record of the end its parent and its notes read.
         if self.remote.is_some() {
+            crate::darwin::share::set_end(pid, rval, uid);
             return;
         }
         if let Some(p) = self.lock().procs.iter_mut().find(|p| p.pid == pid) {
@@ -3243,8 +3289,10 @@ impl ProcTable {
 
     /// The record of `pid`'s last child to end, taken.
     pub fn take_child_end(&self, pid: i32) -> Option<ChildEnd> {
+        // A table that is really somewhere else: the system's record, which
+        // its children's ends and stops made.
         if self.remote.is_some() {
-            return None;
+            return crate::darwin::share::child_end_take(pid);
         }
         self.lock().procs.iter_mut().find(|p| p.pid == pid).and_then(|p| p.child_end.take())
     }
@@ -3254,7 +3302,7 @@ impl ProcTable {
     /// and once only.
     pub fn xhighbits(&self, pid: i32) -> u8 {
         if self.remote.is_some() {
-            return 0;
+            return crate::darwin::share::xhighbits_take(pid);
         }
         self.lock().procs.iter_mut().find(|p| p.pid == pid).map_or(0, |p| std::mem::take(&mut p.xhighbits))
     }
@@ -3475,6 +3523,11 @@ impl ProcTable {
     pub fn alive(&self, pid: i32) -> bool {
         // (the status read after the table is let go, as in `entries`)
         let st = self.lock().procs.iter().find(|p| p.pid == pid).map(|p| Arc::clone(&p.child.status));
+        // Another process's, in a table that is really somewhere else: the
+        // system's, as its list has it.
+        if st.is_none() && self.remote.is_some() {
+            return crate::darwin::share::proc_list().iter().any(|&(p, _, _, zombie)| p == pid && !zombie);
+        }
         st.is_some_and(|st| st.lock().map(|s| s.is_none()).unwrap_or(true))
     }
 

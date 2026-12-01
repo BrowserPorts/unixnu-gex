@@ -264,6 +264,49 @@ pub mod op {
     /// process's pid, parent, group (4 bytes each) and a byte, 1 for a
     /// zombie.
     pub const PROC_LIST: u32 = 87;
+    /// Process notes across the page ([`crate::procnote`]): a listen's
+    /// request the listening process, the process it listens to, its
+    /// listener's id and its thread calls' wait queue; a forget's the
+    /// listening process and the id; a post's the process, the hint and
+    /// the detail; a take's the listening process, its answer each note
+    /// left for it (its listener's id, the hint and the detail).
+    pub const PNOTE_LISTEN: u32 = 88;
+    pub const PNOTE_FORGET: u32 = 89;
+    pub const PNOTE_POST: u32 = 90;
+    pub const PNOTE_TAKE: u32 = 91;
+    /// A process's record of its child's last end or stop
+    /// ([`crate::proc::ProcTable::take_child_end`]), taken: the request
+    /// the pid; the answer 15 bytes: a byte (0 none, 1 one) then the
+    /// child's pid, its status, its uid, its exit value's top byte and
+    /// whether it stopped (a byte).
+    pub const CHILD_END_TAKE: u32 = 92;
+    /// The top byte of an ended process's exit value its parent did not
+    /// take ([`crate::proc::ProcTable::xhighbits`]), taken: the request the
+    /// pid; the answer a byte.
+    pub const XHIGHBITS_TAKE: u32 = 93;
+    /// A live process's uid and `p_nice` as the system's table has them:
+    /// the request the pid; the answer a byte (0 gone, 1 there), the uid
+    /// and the nice value.
+    pub const UID_NICE: u32 = 94;
+    /// A process's stop told to its parent
+    /// ([`crate::proc::ProcTable::stopped_to_parent`]): the request its
+    /// pid, `si_status` and uid.
+    pub const STOPPED_TO_PARENT: u32 = 95;
+    /// A process's `p_nice` in the system's table: the request its pid and
+    /// the value.
+    pub const SET_NICE: u32 = 96;
+    /// An ended process's `p_xstat` ([`crate::proc::ProcTable::xstat`]):
+    /// the request the pid; the answer a byte (0 none, 1 there) and the
+    /// value.
+    pub const XSTAT: u32 = 97;
+    /// A process's `p_lflag` termination bits
+    /// ([`crate::proc::ProcTable::lterm`]): the request the pid; the
+    /// answer 4 bytes.
+    pub const LTERM: u32 = 98;
+    /// What an ending Darwin process says of itself
+    /// ([`crate::proc::ProcTable::set_end`]): the request its pid, the
+    /// value it gave `exit()` and its real uid.
+    pub const SET_END: u32 = 99;
 }
 
 /// Pid 1, Darwin's first process, in the kernel's group and session in
@@ -318,6 +361,84 @@ pub(crate) fn execed(pid: i32) {
 
 /// Darwin's `setpgid` by `caller` of `pid` to `pgid`, in the system's
 /// table: its errno.
+/// Process `pid`'s record of its child's last end or stop, the system
+/// table's, taken ([`op::CHILD_END_TAKE`]).
+pub(crate) fn child_end_take(pid: i32) -> Option<crate::proc::ChildEnd> {
+    let r = remote().expect("a child's end through the global kernel");
+    let mut o = [0u8; 15];
+    call(r, op::CHILD_END_TAKE, &pid.to_le_bytes(), &mut o);
+    (o[0] == 1).then(|| crate::proc::ChildEnd {
+        pid: i32::from_le_bytes(o[1..5].try_into().unwrap()),
+        status: i32::from_le_bytes(o[5..9].try_into().unwrap()),
+        uid: u32::from_le_bytes(o[9..13].try_into().unwrap()),
+        xhighbits: o[13],
+        stopped: o[14] != 0,
+    })
+}
+
+/// What ending process `pid` says of itself, in the system's table
+/// ([`op::SET_END`]).
+pub(crate) fn set_end(pid: i32, rval: u32, uid: u32) {
+    let r = remote().expect("a process's end through the global kernel");
+    let mut req = pid.to_le_bytes().to_vec();
+    req.extend_from_slice(&rval.to_le_bytes());
+    req.extend_from_slice(&uid.to_le_bytes());
+    call(r, op::SET_END, &req, &mut []);
+}
+
+/// Ended process `pid`'s `p_xstat`, the system table's ([`op::XSTAT`]).
+pub(crate) fn xstat(pid: i32) -> Option<u32> {
+    let r = remote().expect("an exit status through the global kernel");
+    let mut o = [0u8; 5];
+    call(r, op::XSTAT, &pid.to_le_bytes(), &mut o);
+    (o[0] == 1).then(|| u32::from_le_bytes(o[1..5].try_into().unwrap()))
+}
+
+/// Process `pid`'s termination bits, the system table's ([`op::LTERM`]).
+pub(crate) fn lterm(pid: i32) -> u32 {
+    let r = remote().expect("termination bits through the global kernel");
+    let mut o = [0u8; 4];
+    call(r, op::LTERM, &pid.to_le_bytes(), &mut o);
+    u32::from_le_bytes(o)
+}
+
+/// Process `pid`'s `p_nice` set to `n` in the system's table
+/// ([`op::SET_NICE`]).
+pub(crate) fn set_nice(pid: i32, n: i32) {
+    let r = remote().expect("a nice value through the global kernel");
+    let mut req = pid.to_le_bytes().to_vec();
+    req.extend_from_slice(&n.to_le_bytes());
+    call(r, op::SET_NICE, &req, &mut []);
+}
+
+/// Process `pid`'s stop told to its parent in the system's table
+/// ([`op::STOPPED_TO_PARENT`]).
+pub(crate) fn stopped_to_parent(pid: i32, si_status: i32, uid: u32) {
+    let r = remote().expect("a stop through the global kernel");
+    let mut req = pid.to_le_bytes().to_vec();
+    req.extend_from_slice(&si_status.to_le_bytes());
+    req.extend_from_slice(&uid.to_le_bytes());
+    call(r, op::STOPPED_TO_PARENT, &req, &mut []);
+}
+
+/// Live process `pid`'s uid and `p_nice` as the system's table has them
+/// ([`op::UID_NICE`]); none for one gone.
+pub(crate) fn uid_nice(pid: i32) -> Option<(u32, i32)> {
+    let r = remote().expect("a process's nice value through the global kernel");
+    let mut o = [0u8; 9];
+    call(r, op::UID_NICE, &pid.to_le_bytes(), &mut o);
+    (o[0] == 1).then(|| (u32::from_le_bytes(o[1..5].try_into().unwrap()), i32::from_le_bytes(o[5..9].try_into().unwrap())))
+}
+
+/// The top byte of ended process `pid`'s exit value, the system table's,
+/// taken ([`op::XHIGHBITS_TAKE`]).
+pub(crate) fn xhighbits_take(pid: i32) -> u8 {
+    let r = remote().expect("a child's exit value through the global kernel");
+    let mut o = [0u8; 1];
+    call(r, op::XHIGHBITS_TAKE, &pid.to_le_bytes(), &mut o);
+    o[0]
+}
+
 /// The process list as the system's table has it ([`op::PROC_LIST`]).
 pub(crate) fn proc_list() -> Vec<(i32, i32, i32, bool)> {
     let r = remote().expect("the process list through the global kernel");
@@ -569,6 +690,13 @@ pub(crate) fn record_get(pid: i32) -> Option<(Vec<u8>, bool)> {
 /// `p_ru` (it ended, and stashed it).
 pub(crate) fn record_has_usage(pid: i32) -> bool {
     record_usage(pid).0.is_some()
+}
+
+/// Process `pid`'s code signing flags as its record here carries them
+/// (the global kernel's), none for no record.
+pub(crate) fn record_csflags(pid: i32) -> Option<u32> {
+    let b = records().get(&pid).map(|e| e.0.clone())?;
+    super::procinfo::Public::of_record(pid, &b).ok().map(|p| p.csflags.load(std::sync::atomic::Ordering::Acquire))
 }
 
 /// Process `pid`'s `p_ru` (`p_ru->ri`, `p_ru->ru`), as its record here
@@ -1206,6 +1334,76 @@ pub fn serve(op: u32, req: &[u8], out: &mut [u8]) -> i64 {
         op::CORPSE_REGISTER | op::CORPSE_FIND | op::CORPSE_REMOVE => super::corpse::serve_registry(op, req, out),
         op::NX => super::disknode::serve(req, out),
         op::VNUSE | op::VNUSE_BUSY => super::vnuse::serve(op, req, out),
+        op::PNOTE_LISTEN | op::PNOTE_FORGET | op::PNOTE_POST | op::PNOTE_TAKE => crate::procnote::serve(op, req, out),
+        op::CHILD_END_TAKE => {
+            let (Some(p), 4, 15..) = (system_procs(), req.len(), out.len()) else { return -EINVAL };
+            let pid = i32::from_le_bytes(req.try_into().unwrap());
+            match p.take_child_end(pid) {
+                None => {
+                    out[..15].fill(0);
+                    15
+                }
+                Some(e) => {
+                    out[0] = 1;
+                    out[1..5].copy_from_slice(&e.pid.to_le_bytes());
+                    out[5..9].copy_from_slice(&e.status.to_le_bytes());
+                    out[9..13].copy_from_slice(&e.uid.to_le_bytes());
+                    out[13] = e.xhighbits;
+                    out[14] = u8::from(e.stopped);
+                    15
+                }
+            }
+        }
+        op::SET_END => {
+            let (Some(p), 12) = (system_procs(), req.len()) else { return -EINVAL };
+            let w = |i: usize| u32::from_le_bytes(req[i * 4..i * 4 + 4].try_into().unwrap());
+            p.set_end(w(0) as i32, w(1), w(2));
+            0
+        }
+        op::XSTAT => {
+            let (Some(p), 4, 5..) = (system_procs(), req.len(), out.len()) else { return -EINVAL };
+            match p.xstat(i32::from_le_bytes(req.try_into().unwrap())) {
+                Some(x) => {
+                    out[0] = 1;
+                    out[1..5].copy_from_slice(&x.to_le_bytes());
+                }
+                None => out[..5].fill(0),
+            }
+            5
+        }
+        op::LTERM => {
+            let (Some(p), 4, 4..) = (system_procs(), req.len(), out.len()) else { return -EINVAL };
+            out[..4].copy_from_slice(&p.lterm(i32::from_le_bytes(req.try_into().unwrap())).to_le_bytes());
+            4
+        }
+        op::SET_NICE => {
+            let (Some(p), 8) = (system_procs(), req.len()) else { return -EINVAL };
+            p.set_nice(i32::from_le_bytes(req[..4].try_into().unwrap()), i32::from_le_bytes(req[4..].try_into().unwrap()));
+            0
+        }
+        op::STOPPED_TO_PARENT => {
+            let (Some(p), 12) = (system_procs(), req.len()) else { return -EINVAL };
+            let w = |i: usize| i32::from_le_bytes(req[i * 4..i * 4 + 4].try_into().unwrap());
+            p.stopped_to_parent(w(0), w(1), w(2) as u32);
+            0
+        }
+        op::UID_NICE => {
+            let (Some(p), 4, 9..) = (system_procs(), req.len(), out.len()) else { return -EINVAL };
+            match p.live_nice(i32::from_le_bytes(req.try_into().unwrap())) {
+                Some((uid, nice)) => {
+                    out[0] = 1;
+                    out[1..5].copy_from_slice(&uid.to_le_bytes());
+                    out[5..9].copy_from_slice(&nice.to_le_bytes());
+                }
+                None => out[..9].fill(0),
+            }
+            9
+        }
+        op::XHIGHBITS_TAKE => {
+            let (Some(p), 4, 1..) = (system_procs(), req.len(), out.len()) else { return -EINVAL };
+            out[0] = p.xhighbits(i32::from_le_bytes(req.try_into().unwrap()));
+            1
+        }
         op::PROC_LIST => {
             let (Some(p), 0) = (system_procs(), req.len()) else { return -EINVAL };
             let mut b = Vec::new();
@@ -1713,7 +1911,7 @@ mod tests {
 
     #[test]
     fn every_call_has_a_number_of_its_own() {
-        let mut all = vec![op::NEXT, op::ORIGIN, op::SYSTEM_STRING, op::TC_SET_STATIC, op::TC_QUERY, op::TC_HAS_UUID, op::TC_LOAD, op::TC_BOOT_LOADED, op::TC_MARK_LOADED, op::CO_FORK, op::CO_ADOPT_CORPSE, op::CO_EXEC, op::CO_MEMBERSHIP, op::CO_THREAD_GROUP, op::CO_PRIVILEGED, op::CO_LEADER, op::CO_TASK_TERMINATED, op::CO_ACTIVATE, op::CO_RELEASE, op::CO_PLACE, op::CO_LIST, op::CO_CREATE, op::CO_TERMINATE, op::CO_KIND, op::CO_SET_NAME, op::HELD_CLAIM, op::HELD_HOLDER, op::HELD_LET_GO, op::HELD_ANY, op::HELD_TOUCH, op::HELD_COUNT, op::VALUE, op::BOOT_PAYLOAD, op::DEV_TIMES, op::MAILBOX_PUT, op::MAILBOX_TAKE, op::IPC_TAKE, op::IPC_PUT, op::IPC_LOST, op::WHOLE_TAKE, op::WHOLE_PUT, op::SCHED, op::PROC_SEED, op::RECORD_PUT, op::RECORD_GET, op::RECORD_EXITED, op::CHANGE_POST, op::CHANGE_TAKE, op::CHANGE_DONE, op::CHANGE_STATE, op::JOB_SET, op::DWAIT, op::SPAWN_ACK, op::SPAWN_TAKE, op::EXECED, op::DSETPGID, op::SPAWN_POLICY, op::NX, op::VNUSE, op::VNUSE_BUSY, op::PROC_LIST];
+        let mut all = vec![op::NEXT, op::ORIGIN, op::SYSTEM_STRING, op::TC_SET_STATIC, op::TC_QUERY, op::TC_HAS_UUID, op::TC_LOAD, op::TC_BOOT_LOADED, op::TC_MARK_LOADED, op::CO_FORK, op::CO_ADOPT_CORPSE, op::CO_EXEC, op::CO_MEMBERSHIP, op::CO_THREAD_GROUP, op::CO_PRIVILEGED, op::CO_LEADER, op::CO_TASK_TERMINATED, op::CO_ACTIVATE, op::CO_RELEASE, op::CO_PLACE, op::CO_LIST, op::CO_CREATE, op::CO_TERMINATE, op::CO_KIND, op::CO_SET_NAME, op::HELD_CLAIM, op::HELD_HOLDER, op::HELD_LET_GO, op::HELD_ANY, op::HELD_TOUCH, op::HELD_COUNT, op::VALUE, op::BOOT_PAYLOAD, op::DEV_TIMES, op::MAILBOX_PUT, op::MAILBOX_TAKE, op::IPC_TAKE, op::IPC_PUT, op::IPC_LOST, op::WHOLE_TAKE, op::WHOLE_PUT, op::SCHED, op::PROC_SEED, op::RECORD_PUT, op::RECORD_GET, op::RECORD_EXITED, op::CHANGE_POST, op::CHANGE_TAKE, op::CHANGE_DONE, op::CHANGE_STATE, op::JOB_SET, op::DWAIT, op::SPAWN_ACK, op::SPAWN_TAKE, op::EXECED, op::DSETPGID, op::SPAWN_POLICY, op::NX, op::VNUSE, op::VNUSE_BUSY, op::PROC_LIST, op::PNOTE_LISTEN, op::PNOTE_FORGET, op::PNOTE_POST, op::PNOTE_TAKE, op::CHILD_END_TAKE, op::XHIGHBITS_TAKE, op::UID_NICE, op::STOPPED_TO_PARENT, op::SET_NICE, op::XSTAT, op::LTERM, op::SET_END];
         let n = all.len();
         all.sort_unstable();
         all.dedup();
@@ -1762,6 +1960,15 @@ mod tests {
         assert_eq!(&b[..n], &want[..]);
         assert!(want.chunks(13).any(|e| e[..4] == c.to_le_bytes() && e[8..12] == c.to_le_bytes()));
         assert_eq!(serve(op::PROC_LIST, &[], &mut b[..1]), n as i64, "the room needed when there is too little");
+        // A child's end, the parent's record of it taken through the
+        // channel once.
+        let gc = t.spawn(sh);
+        t.exit_code(gc, 3);
+        let mut e = [0u8; 15];
+        assert_eq!(serve(op::CHILD_END_TAKE, &sh.to_le_bytes(), &mut e), 15);
+        assert_eq!((e[0], i32::from_le_bytes(e[1..5].try_into().unwrap()), e[14]), (1, gc, 0));
+        assert_eq!(serve(op::CHILD_END_TAKE, &sh.to_le_bytes(), &mut e), 15);
+        assert_eq!(e[0], 0, "taken once");
     }
 
     #[test]
@@ -1770,6 +1977,6 @@ mod tests {
         assert_eq!(serve(op::NEXT, &[9], &mut o), -22);
         assert_eq!(serve(op::NEXT, &[], &mut o), -22);
         assert_eq!(serve(op::NEXT, &[0], &mut o[..4]), -22);
-        assert_eq!(serve(99, &[], &mut o), -78);
+        assert_eq!(serve(250, &[], &mut o), -78);
     }
 }

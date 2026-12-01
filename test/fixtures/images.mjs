@@ -123,6 +123,11 @@ const DARWIN_STATIC_AS = { xmach: '0:0', xsys: '0:0', stdstat: '0:0' };
 /** The `darwin-dyn` image's dynamic programs, each with the arguments gexc
  *  runs it with. */
 const DARWIN_DYN = { hello: ['a', 'b'], dynspawn: [], pipespawn: [], regioncow: [], sotimeo: [], alarmwake: [], exitreason: [] };
+/** The `darwin-dyn` image's programs that check themselves (each prints
+ *  its name and "ok" when all of its checks hold; gexc's run of it is the
+ *  named suite's, tests/darwin/run.sh): placed and trusted with the
+ *  others, not run here. */
+const DARWIN_DYN_SELF = ['fork'];
 const DARWIN_BOOT = ['DeviceTree', 'sandbox_profile.bin', 'sandbox_builtin.bin', 'sandbox_protobox.bin', 'img4_anchor.der', 'SystemVolume.attrs'];
 
 export const images = {
@@ -325,7 +330,7 @@ export const images = {
     return null;
   },
   // `darwin-dyn`: dynamic programs through dyld and the shared cache
-  // (DARWIN_DYN: tests/darwin/src/hello.c, dynspawn.c, pipespawn.c, regioncow.c), each from the
+  // (DARWIN_DYN: tests/darwin/src/hello.c, dynspawn.c, pipespawn.c, regioncow.c; DARWIN_DYN_SELF: fork.c), each from the
   // root's /var/tmp as tests/darwin/run.sh places it (gex-darwin-NAME,
   // owned by root), the boot payload with them trusted, and what gexc
   // prints running each on the root (GEX_DARWIN_ROOT) and a clone of disk0
@@ -338,14 +343,15 @@ export const images = {
     if (!boot || !existsSync(join(boot, 'TrustCache'))) return 'GEX_DARWIN_BOOT: the device\'s boot payload (its TrustCache bundle, Sandbox profiles, ...)';
     if (!root || !existsSync(join(root, 'usr/lib/dyld'))) return 'GEX_DARWIN_ROOT: a Darwin root with usr/lib/dyld';
     if (!disk0 || !existsSync(disk0) || !existsSync(`${disk0}.missing`)) return 'GEX_DARWIN_DISK0: the disk0 image and its .missing';
-    for (const p of Object.keys(DARWIN_DYN)) if (!existsSync(join(ROOT, 'tests/darwin/bin', p))) return `no tests/darwin/bin/${p} (tests/darwin/build.sh)`;
+    const progs = [...Object.keys(DARWIN_DYN), ...DARWIN_DYN_SELF];
+    for (const p of progs) if (!existsSync(join(ROOT, 'tests/darwin/bin', p))) return `no tests/darwin/bin/${p} (tests/darwin/build.sh)`;
     const gexc = process.env.GEXC_A64 || process.env.GEXC || join(ROOT, 'target/release/gexc');
     if (!existsSync(gexc)) return `no gexc at ${gexc} (GEXC_A64)`;
     const out = join(work, 'darwin-dyn');
     rmSync(out, { recursive: true, force: true });
     mkdirSync(join(out, 'boot'), { recursive: true });
-    for (const p of Object.keys(DARWIN_DYN)) copyFileSync(join(ROOT, 'tests/darwin/bin', p), join(out, p));
-    const tc = spawnSync('python3', ['-I', join(ROOT, 'tools/darwin-trust-cache.py'), '-o', join(out, 'boot/TrustCache'), '--bundle', join(boot, 'TrustCache'), ...Object.keys(DARWIN_DYN).map((p) => join(out, p))], { encoding: 'utf8' });
+    for (const p of progs) copyFileSync(join(ROOT, 'tests/darwin/bin', p), join(out, p));
+    const tc = spawnSync('python3', ['-I', join(ROOT, 'tools/darwin-trust-cache.py'), '-o', join(out, 'boot/TrustCache'), '--bundle', join(boot, 'TrustCache'), ...progs.map((p) => join(out, p))], { encoding: 'utf8' });
     if (tc.status !== 0) throw new Error(`tools/darwin-trust-cache.py: ${(tc.stderr || tc.stdout).trim()}`);
     const files = ['TrustCache'];
     for (const f of DARWIN_BOOT) {

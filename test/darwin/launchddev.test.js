@@ -21,6 +21,12 @@ export default async function (t) {
   const device = Object.fromEntries(native.device.map((f) => [f, new URL(t.work(`darwin-dyn/device/${f}`))]));
   const disk0 = { url: t.work('darwin-root/disk0'), missing: new URL(t.work('darwin-root/disk0.missing')) };
   const sys = new System({ baseUrl: t.baseUrl, arch: 'aarch64', darwin: { boot, disk0, device, strict: true }, debug: t.debug() });
+  // The whole console, as it is said: the system's state keeps only its
+  // last part, and one report can be longer than that.
+  let said = '';
+  sys.addEventListener('console', (e) => {
+    said += e.text;
+  });
   const fs = new MemoryFilesystem(sys);
   fs.addTar(t.work('darwin-root/root.tar'), { lazy: t.work('darwin-root/root-lazy.json') });
   await timeout(sys.boot(['/sbin/launchd']), 240000, 'boot');
@@ -29,8 +35,8 @@ export default async function (t) {
     look();
   });
   const st = await timeout(ended, 900000, 'launchd');
-  await t.saveFile('console.txt', sys.state.console);
-  const lines = sys.state.console.split('\n');
+  await t.saveFile('console.txt', said);
+  const lines = said.split('\n');
   eq("libignition's stages, as in gexc's boot as the web device", lines.filter((l) => l.startsWith('libignition: ')), native.ignition);
   // Where the page's boot goes on from there: what it reports first.
   for (const l of lines.filter((l) => l.includes('Darwin: not implemented: ')).slice(0, 5)) t.say(`page: ${l.slice(0, 300)}`);

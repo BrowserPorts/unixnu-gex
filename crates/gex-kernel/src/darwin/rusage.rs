@@ -367,6 +367,52 @@ impl Shared {
         *self.child.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// What an exec's process keeps of its usage, for a host that runs the
+    /// image in a memory of its own (the page): its fork's start, its
+    /// reaped children's sums and `p_stats`, and what its new task takes
+    /// of the old one's (`task_rollup_accounting_info`: its wakeups, page-
+    /// ins, disk I/O, logical writes and bank bills). Not its wirings nor
+    /// its footprint meter, which its new map's are (the exec resets the
+    /// meter), nor an end's, which a live process has none of.
+    pub(crate) fn put_exec(&self, p: &mut super::ipc::wire::Put) {
+        p.u64(self.start_abstime.load(Ordering::Acquire));
+        p.u64(self.interrupt_wkups.load(Ordering::Acquire));
+        p.u64(self.pkg_idle_wkups.load(Ordering::Acquire));
+        p.bool(self.wkups_unkept.load(Ordering::Acquire));
+        p.u64(self.pageins.load(Ordering::Acquire));
+        p.u64(self.disk_read.load(Ordering::Acquire));
+        p.u64(self.disk_total.load(Ordering::Acquire));
+        p.i64(self.logical_writes.load(Ordering::Acquire));
+        let c = self.child();
+        for v in [c.user_time, c.system_time, c.pkg_idle_wkups, c.interrupt_wkups, c.pageins, c.elapsed_abstime, c.unkept] {
+            p.u64(v);
+        }
+        self.ru.put_exec(p);
+        let b = std::sync::Arc::clone(&self.bank.lock().unwrap_or_else(|e| e.into_inner()));
+        p.u64(b.to_me.load(Ordering::Acquire));
+        p.u64(b.to_others.load(Ordering::Acquire));
+        p.bool(b.unkept.load(Ordering::Acquire));
+    }
+
+    /// [`Shared::put_exec`]'s figures taken into this process's usage.
+    pub(crate) fn take_exec(&self, g: &mut super::ipc::wire::Get<'_>) -> Result<(), super::ipc::wire::Bad> {
+        self.start_abstime.store(g.u64()?, Ordering::Release);
+        self.interrupt_wkups.store(g.u64()?, Ordering::Release);
+        self.pkg_idle_wkups.store(g.u64()?, Ordering::Release);
+        self.wkups_unkept.store(g.bool()?, Ordering::Release);
+        self.pageins.store(g.u64()?, Ordering::Release);
+        self.disk_read.store(g.u64()?, Ordering::Release);
+        self.disk_total.store(g.u64()?, Ordering::Release);
+        self.logical_writes.store(g.i64()?, Ordering::Release);
+        *self.child.lock().unwrap_or_else(|e| e.into_inner()) = Child { user_time: g.u64()?, system_time: g.u64()?, pkg_idle_wkups: g.u64()?, interrupt_wkups: g.u64()?, pageins: g.u64()?, elapsed_abstime: g.u64()?, unkept: g.u64()? };
+        self.ru.take_exec(g)?;
+        let b = std::sync::Arc::clone(&self.bank.lock().unwrap_or_else(|e| e.into_inner()));
+        b.to_me.store(g.u64()?, Ordering::Release);
+        b.to_others.store(g.u64()?, Ordering::Release);
+        b.unkept.store(g.bool()?, Ordering::Release);
+        Ok(())
+    }
+
     /// The record `proc_exit` left, once it has.
     pub fn exited(&self) -> Option<Record> {
         *self.exit.lock().unwrap_or_else(|e| e.into_inner())

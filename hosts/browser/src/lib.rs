@@ -9903,6 +9903,9 @@ fn syscall_entry(ctx: i32, pc: i64) {
             // could not get: the exec fails while it still can, as one whose
             // interpreter is missing does (`ENOENT`), not in a Worker that
             // never starts.
+            // A Darwin process's: switched over to its image here, and the
+            // image run in a Worker of its own (`darwin::exec_in_place`).
+            SyscallOutcome::Exec { path, argv, envp } if h.kernel.darwin => darwin::exec_in_place(h, &path, &argv, &envp),
             SyscallOutcome::Exec { ref path, .. } if vfork::exec_unrunnable(h, path) => {
                 let mut gm = guest();
                 let ctx_addr = h.threads[cur()].ctx_addr();

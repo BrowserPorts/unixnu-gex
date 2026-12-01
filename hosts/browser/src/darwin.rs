@@ -164,12 +164,16 @@ fn start(h: &mut Host, path: &str, argv: &[String], envp: &[String]) -> Result<u
     join_system(h).map_err(load)?;
     // A spawned child: its task, its switch to its image and its task
     // enabled, as its spawner's call does natively.
+    // A spawned child's start answers its spawner's call; an exec in
+    // place's answers none.
+    let mut answers_spawner = false;
     let (img, spawn_exec): (darwin::image::DarwinImage, Option<Box<darwin::execve::Image>>) = match (first, spawned) {
         (None, Some(blob)) => {
-            let (img, exec) = spawned_start(h, &blob)?;
+            let (img, exec, spawned) = spawned_start(h, &blob)?;
             // The booted system's grafts, in this process's view of the
             // system it joins (as each process of the page has them).
             h.kernel.darwin_boot_grafts();
+            answers_spawner = spawned;
             (img, Some(exec))
         }
         (Some(img), _) => {
@@ -349,7 +353,7 @@ fn start(h: &mut Host, path: &str, argv: &[String], envp: &[String]) -> Result<u
     let _ = CALLS.compare_exchange(CALLS_CAN, CALLS_WANTED, std::sync::atomic::Ordering::AcqRel, std::sync::atomic::Ordering::Acquire);
     // A spawned child's memory built and its image and stack in place: its
     // spawner's call returns (the native host's `ImagePlaced`).
-    if spawn_exec_placed {
+    if spawn_exec_placed && answers_spawner {
         darwin::share::spawn_started(h.kernel.pid, h.kernel.dtask.original_ppid, 0);
     }
     Ok(entry)
@@ -534,6 +538,7 @@ pub(crate) fn spawn_stage(h: &mut Host, m: &mut GuestMem<'_>, pid_addr: u64) -> 
     let pid = child.pid;
     let img = child.darwin_exec.take().expect("a spawned child's image");
     let mut carried = gex_kernel::darwin::ipc::wire::Put::default();
+    carried.u8(CARRY_SPAWN);
     let mut lost: Vec<String> = carry::put_task(&child.dtask, &mut carried).into_iter().map(|f| format!("its task's {f}")).collect();
     carry::put_image(&img, &mut carried);
     carried.u64(child.signals.thread().darwin_id());
@@ -909,7 +914,7 @@ fn join_system(h: &mut Host) -> Result<(), String> {
 /// process marked exec'd, its task enabled and its NOTE_EXEC posted; then
 /// what its run's start sets (its pages, dyld's image info range, the
 /// strict switch, its platform, its signals and descriptor limit).
-fn spawned_start(h: &mut Host, blob: &[u8]) -> Result<(gex_kernel::darwin::image::DarwinImage, Box<gex_kernel::darwin::execve::Image>), Fail> {
+fn spawned_start(h: &mut Host, blob: &[u8]) -> Result<(gex_kernel::darwin::image::DarwinImage, Box<gex_kernel::darwin::execve::Image>, bool), Fail> {
     use gex_kernel::darwin::{self, carry, share};
     use gex_kernel::Errno;
     let k = &mut h.kernel;
@@ -917,6 +922,11 @@ fn spawned_start(h: &mut Host, blob: &[u8]) -> Result<(gex_kernel::darwin::image
     // Its spawner, whom its start's answer wakes.
     let ppid = k.procs.ppid(pid);
     let g = &mut darwin::ipc::wire::Get::new(blob);
+    match g.u8() {
+        Ok(CARRY_SPAWN) => {}
+        Ok(CARRY_EXEC) => return exec_started(h, g).map(|(l, i)| (l, i, false)),
+        other => panic!("gex: process {pid}: what its start was given is neither a spawn's nor an exec's ({other:?})"),
+    }
     let got = (|| Ok::<_, darwin::ipc::wire::Bad>((carry::get_task(g)?, carry::get_image(g)?, g.u64()?)))();
     let (task, img, thread_id) = match got {
         Ok(v) if g.done() => v,
@@ -974,6 +984,116 @@ fn spawned_start(h: &mut Host, blob: &[u8]) -> Result<(gex_kernel::darwin::image
     k.procs.set_execed(pid);
     k.darwin_task_enable();
     gex_kernel::procnote::post(pid, gex_kernel::procnote::note::EXEC);
+    // What its run's start sets (the native host's `run_program_with`).
+    k.darwin_use_pages();
+    k.darwin_dyld_infos = loaded.dyld_infos;
+    k.darwin_dyld_infos_size = loaded.dyld_infos_size;
+    k.darwin_dyld_final = false;
+    k.dtask.strict = STRICT.load(std::sync::atomic::Ordering::Relaxed);
+    k.dtask.platform = loaded.platform;
+    k.darwin_signals_init();
+    k.darwin_nofile_sync();
+    Ok((loaded, Box::new(img), true))
+}
+
+/// What a Worker's start is given ([`gex_darwin_adopt_carry`]): a
+/// posix_spawn's child ([`spawn_stage`]) or an exec in place's process
+/// ([`exec_in_place`]).
+const CARRY_SPAWN: u8 = 0;
+const CARRY_EXEC: u8 = 1;
+
+/// A Darwin process's exec in place (`execve`, or posix_spawn with
+/// POSIX_SPAWN_SETEXEC: the image its call activated, `Kernel::darwin_exec`),
+/// as the native host's `exec_darwin` makes it, the image run in a Worker
+/// and memory of its own, as every exec in the page gets (`exec_away`):
+/// the process switched over to the image here, in its own kernel (its
+/// other threads gone, its signal actions the new image's, its old task's
+/// ports, threads and knotes torn down: `darwin_exec_switch`), then its
+/// task, the image and what it keeps of its usage carried
+/// ([`gex_kernel::darwin::carry::put_exec`]) with its descriptors,
+/// directory and Unix state as an exec's are staged. What would not cross
+/// is said, and the process ends killed: the exec is past its point of no
+/// return.
+pub(crate) fn exec_in_place(h: &mut Host, path: &str, argv: &[String], envp: &[String]) -> i32 {
+    use gex_kernel::darwin::carry;
+    let img = h.kernel.darwin_exec.take().expect("a Darwin exec's activated image (Kernel::darwin_exec)");
+    let k = &mut h.kernel;
+    let tid = if k.sig_tid != 0 { k.sig_tid } else { k.tid };
+    k.exec_signals(tid);
+    k.exe_path = img.path.clone();
+    k.darwin_exec_switch(img.spawn.as_ref(), img.thread_id, img.setid);
+    let mut carried = gex_kernel::darwin::ipc::wire::Put::default();
+    carried.u8(CARRY_EXEC);
+    let lost = carry::put_exec(k, &img, &mut carried);
+    if !lost.is_empty() {
+        for l in lost {
+            k.darwin_unimplemented(format!("an exec's image in a Worker of its own: its task's {l} does not cross; the process is killed"));
+        }
+        task_end(k);
+        return exit_process(-9);
+    }
+    vfork::stage_darwin_exec();
+    let r = exec_away(h, path, argv, envp);
+    vfork::set_darwin_carry(carried.0);
+    r
+}
+
+/// An exec in place's process's start in this Worker, from what its old
+/// Worker made of it ([`exec_in_place`]), as the native host's
+/// `exec_darwin` goes on once the image is switched to: its task (its
+/// usage with it) and its new thread's id taken up, one of the page's
+/// processes again, its ended threads' figures in its table; its image
+/// loaded (`Kernel::darwin_load_image`: past the exec's point of no
+/// return, a load that fails kills it, as `badtoolate` does), activated,
+/// the process marked exec'd, its task enabled and its NOTE_EXEC posted;
+/// then what its run's start sets.
+fn exec_started(h: &mut Host, g: &mut gex_kernel::darwin::ipc::wire::Get<'_>) -> Result<(gex_kernel::darwin::image::DarwinImage, Box<gex_kernel::darwin::execve::Image>), Fail> {
+    use gex_kernel::darwin::{self, carry};
+    let k = &mut h.kernel;
+    let pid = k.pid;
+    let e = match carry::take_exec(g) {
+        Ok(e) if g.done() => e,
+        other => panic!("gex: process {pid}: what its exec's old Worker made of it did not come whole ({:?})", other.err()),
+    };
+    k.dtask = e.task;
+    k.signals.thread().set_darwin_id(e.thread_id);
+    calls_init(k);
+    k.darwin_page_start();
+    k.procs.add_dead_cpu(pid, e.dead_cpu);
+    k.procs.add_dead_runnable(pid, e.dead_runnable);
+    k.procs.add_dead_instructions(pid, e.dead_instructions);
+    if k.sig_tid == 0 {
+        let tid = k.tid;
+        k.thread_sig(tid);
+    }
+    k.darwin_exec_resume(e.sig, e.realtimer, e.vtimers);
+    let img = e.image;
+    let loaded = match k.darwin_load_image(&img) {
+        Ok(l) => l,
+        Err((_, why)) => {
+            task_end(k);
+            return Err(Fail::Killed(format!("exec: {why}")));
+        }
+    };
+    k.exe_path = img.path.clone();
+    k.dtask.platform = loaded.platform;
+    {
+        let l = darwin::exec::Loaded {
+            mach_header: loaded.program.exe.segments.iter().map(|s| s.vaddr).min().unwrap_or(0),
+            dylinker: loaded.dylinker.as_deref().filter(|_| loaded.program.interp.is_some()),
+            stacksize: loaded.stacksize,
+            exe_path: &img.path,
+            file_start: img.arch_offset,
+            code_signature: loaded.code_signature.as_deref(),
+            signature: Some(img.load.clone()),
+            nano: img.spawn.as_ref().is_some_and(|sp| sp.flags & darwin::spawn::flag::NANO_ALLOCATOR != 0),
+        };
+        k.darwin_activate(&l);
+    }
+    // exec_mach_imgact's P_EXEC (the switch posted its NOTE_EXEC) and the
+    // new task's ipc_task_enable.
+    k.procs.set_execed(pid);
+    k.darwin_task_enable();
     // What its run's start sets (the native host's `run_program_with`).
     k.darwin_use_pages();
     k.darwin_dyld_infos = loaded.dyld_infos;

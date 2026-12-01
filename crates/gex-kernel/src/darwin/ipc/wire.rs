@@ -47,6 +47,9 @@ impl Put {
     pub fn u64(&mut self, v: u64) {
         self.0.extend_from_slice(&v.to_le_bytes());
     }
+    pub fn i64(&mut self, v: i64) {
+        self.0.extend_from_slice(&v.to_le_bytes());
+    }
     pub fn len(&mut self, n: usize) {
         self.u64(n as u64);
     }
@@ -99,6 +102,9 @@ impl<'a> Get<'a> {
     }
     pub fn u64(&mut self) -> Result<u64, Bad> {
         Ok(u64::from_le_bytes(self.take(8, "a 64-bit word")?.try_into().unwrap()))
+    }
+    pub fn i64(&mut self) -> Result<i64, Bad> {
+        Ok(self.u64()? as i64)
     }
     pub fn len(&mut self) -> Result<usize, Bad> {
         let at = self.at;

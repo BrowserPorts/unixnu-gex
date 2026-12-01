@@ -256,7 +256,7 @@ pub fn boot(trust_cache: Option<&[u8]>, sandbox: SandboxProfiles, device_tree: O
     // off them.
     pagecache::set_on();
     // The device facts that stand in until measured, once at start.
-    if let Some(gaps) = storage::unmeasured() {
+    if let Some(gaps) = storage::unmeasured().filter(|_| share::said_once(share::said::UNMEASURED)) {
         crate::darwin_say!("[gex] Darwin: {gaps}");
     }
     for (vol, spec) in volume_attrs {

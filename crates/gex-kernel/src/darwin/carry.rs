@@ -167,6 +167,7 @@ fn uncarried(t: &Task) -> Vec<&'static str> {
         pcaction: _,
         persona: _,
         textoff: _,
+        textvp: _,
         uniqueid: _,
         puniqueid: _,
         uuid: _,

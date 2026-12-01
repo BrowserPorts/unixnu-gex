@@ -483,6 +483,16 @@ impl Kernel {
         self.darwin_sb_vnode_check(op::FILE_MOUNT_UPDATE, v)
     }
 
+    /// `mac_mount_check_umount` of a mount whose filesystem is `fsname`,
+    /// covering vnode `v`: Sandbox's hook (slot 91 of its ops,
+    /// 0xfffffff0069f6fcc) asks file-unmount (op 28) of the mount's
+    /// `vfs_vnodecovered` with the mount in the arguments (`args[0x130]`,
+    /// `args[0x190]` bit 5), as its remount hook does; AMFI has none.
+    pub(crate) fn darwin_mac_check_mount_umount(&mut self, mut v: SbVnode, fsname: &'static [u8]) -> u32 {
+        v.fs = &fsname[..fsname.len().min(15)];
+        self.darwin_sb_vnode_check(op::FILE_UNMOUNT, v)
+    }
+
     /// `mpo_vnode_check_open` of open mode `fmode` (FREAD, FWRITE, O_TRUNC):
     /// file-read-data to read, then file-write-data to write or truncate.
     pub(crate) fn darwin_mac_check_vnode_open(&mut self, v: SbVnode, fmode: u32) -> u32 {

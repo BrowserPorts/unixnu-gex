@@ -427,13 +427,19 @@ fn apply(b: &[u8]) -> Result<(), String> {
     if !g.done() {
         return Err("bytes past its last graft counter".into());
     }
-    let added = super::kern::take_up_mounts(boot, got.into_iter().map(|m| (m.on, m.from, m.fsid, m.fs, m.vol, m.owner, m.state)).collect())?;
+    let (added, gone) = super::kern::take_up_mounts(boot, got.into_iter().map(|m| (m.on, m.from, m.fsid, m.fs, m.vol, m.owner, m.state)).collect())?;
     super::kern::set_mount_generation(generation);
     super::kern::set_mntid_gen(u16::try_from(mntid_gen).map_err(|_| format!("its mntid_gen {mntid_gen}, past a u_short"))?);
     if container_rw {
         super::apfsmount::container_made_writable();
     }
-    for mnt in added {
+    // An unmount another process made: the mount's files gone from this
+    // process's file system, its mount point the directory it covered.
+    for mnt in gone {
+        crate::vfs::add_system_unmount(mnt.on);
+    }
+    // (one another process mounted and unmounted since has none)
+    for mnt in added.into_iter().filter(|m| m.state().lflag & super::kern::MNT_LDEAD == 0) {
         give_files(mnt);
     }
     // The grafts this process has are the list's first, in its order (an

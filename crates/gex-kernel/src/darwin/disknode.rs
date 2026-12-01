@@ -194,6 +194,7 @@ enum Call {
     Xattr = 13,
     JobjGe = 14,
     AllocJobj = 15,
+    Unmount = 16,
 }
 
 impl Call {
@@ -215,6 +216,7 @@ impl Call {
             13 => Xattr,
             14 => JobjGe,
             15 => AllocJobj,
+            16 => Unmount,
             _ => return None,
         })
     }
@@ -222,7 +224,7 @@ impl Call {
     /// Whether the call changes the container: its answer is never asked
     /// for twice (a short one: an error said within [`SAID_MAX`]).
     fn changes(self) -> bool {
-        matches!(self, Call::MountRw | Call::VfsSync | Call::UnmountForced | Call::VnodeGet | Call::Setattr | Call::AllocJobj)
+        matches!(self, Call::MountRw | Call::VfsSync | Call::UnmountForced | Call::Unmount | Call::VnodeGet | Call::Setattr | Call::AllocJobj)
     }
 }
 
@@ -299,6 +301,7 @@ pub(crate) fn serve(req: &[u8], out: &mut [u8]) -> i64 {
             Call::MountRw => mount_rw(index).map(|()| Vec::new())?,
             Call::VfsSync => vfs_sync(index, a.get(..4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).ok_or("no waitfor")?).map(|()| Vec::new())?,
             Call::UnmountForced => unmount_forced(index).map(|()| Vec::new())?,
+            Call::Unmount => unmount(index).map(|()| Vec::new())?,
             Call::VnodeGet => vnode_get(index, u(0).ok_or("no inode")?).map(|()| Vec::new())?,
             Call::Setattr => {
                 let ino = u(0).ok_or("no inode")?;
@@ -472,12 +475,29 @@ pub fn unmount_forced(index: u32) -> Result<(), String> {
     if let Some(r) = super::share::remote() {
         return through(r, Call::UnmountForced, index, &[]).map(|_| ());
     }
+    unmount_here(index, true)
+}
+
+/// `dounmount(mp, 0)`'s `VFS_UNMOUNT` of the volume in slot `index`, which
+/// the kernel's container holds mounted read-write, after its `VFS_SYNC`
+/// and a `vflush` that found no vnode of it in use: apfs_vfsop_unmount's
+/// commit and its writes in the next transaction, left open
+/// ([`super::apfswrite::fsops::unmount`]). On a content-protected volume
+/// its teardown of the crypto-state caches is not implemented.
+pub fn unmount(index: u32) -> Result<(), String> {
+    if let Some(r) = super::share::remote() {
+        return through(r, Call::Unmount, index, &[]).map(|_| ());
+    }
+    unmount_here(index, false)
+}
+
+fn unmount_here(index: u32, forced: bool) -> Result<(), String> {
     kernel_op(|nx| {
         let (sb, _) = nx.vol_sb_read(index as usize)?;
         if u64::from_le_bytes(sb[0x108..0x110].try_into().unwrap()) & super::apfsread::APFS_FS_UNENCRYPTED == 0 {
             return Err(format!("not implemented: apfs_vfsop_unmount's teardown of the crypto-state caches of volume slot {index}, which is encrypted (the ep cache's invalidation, K 0x66cbc24)"));
         }
-        super::apfswrite::fsops::unmount(nx, index as usize, true, &mut nanotime)
+        super::apfswrite::fsops::unmount(nx, index as usize, forced, &mut nanotime)
     })
 }
 

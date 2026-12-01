@@ -584,7 +584,7 @@ impl Kernel {
     /// volume the kernel's container in the disk0 image holds read-write,
     /// the pass then writes the times its inodes hold and the container's
     /// open transaction is committed ([`super::disknode::vfs_sync`]).
-    fn darwin_vfs_sync(&mut self, mnt: &'static Mount, waitfor: u32) {
+    pub(super) fn darwin_vfs_sync(&mut self, mnt: &'static Mount, waitfor: u32) {
         const MNT_UPDATE: u32 = 0x1_0000;
         if mnt.fs != kern::Fs::Apfs || mnt.state().apfs_ro == Some(true) {
             return;

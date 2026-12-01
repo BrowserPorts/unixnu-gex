@@ -40,6 +40,11 @@ pub mod cmd {
     pub const SIOCSPGRP: u64 = 0x8004_7308;
     pub const SIOCGPGRP: u64 = 0x4004_7309;
     pub const SIOCSETOT: u64 = 0x8004_7380;
+    /// `bsd/sys/ttycom.h`.
+    pub const TIOCREVOKE: u64 = 0x2000_7451;
+    pub const TIOCREVOKECLEAR: u64 = 0x2000_7450;
+    /// `bsd/sys/fsctl.h`: `_IOW('A', 24, fsioc_auth_fs_t)`.
+    pub const FSIOC_AUTH_FS: u64 = 0x8008_4118;
 }
 
 /// The `FCNTLFLAGS` (`FAPPEND|FASYNC|FFSYNC|FFDSYNC|FNONBLOCK`) as Darwin
@@ -563,6 +568,13 @@ impl Kernel {
                 cmd::FIONBIO | cmd::FIOASYNC => Ok(()),
                 _ => Err(Errno::ENOTTY),
             },
+            // vn_ioctl of a FIFO's or a device's vnode, before its
+            // VNOP_IOCTL: a revoke's and a filesystem's authentication
+            // commands refused, a block size not set from user space, and a
+            // FIFO of no device type.
+            Kind::Vnode(FileType::Fifo | FileType::CharDevice | FileType::BlockDevice) if matches!(com, cmd::TIOCREVOKE | cmd::TIOCREVOKECLEAR | cmd::FSIOC_AUTH_FS) => Err(Errno::ENOTTY),
+            Kind::Vnode(FileType::Fifo | FileType::CharDevice | FileType::BlockDevice) if com == super::disknode::dkioc::SETBLOCKSIZE => Err(Errno::EPERM),
+            Kind::Vnode(FileType::Fifo) if com == cmd::FIODTYPE => Err(Errno::ENOTTY),
             // The console device, as `kmopen` sets it up (`bsd/dev/arm/km.c`).
             Kind::Vnode(FileType::CharDevice) if file.path == "/dev/console" && com == cmd::FIODTYPE => {
                 const D_TTY: i32 = 3;

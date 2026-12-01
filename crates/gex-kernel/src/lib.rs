@@ -724,7 +724,7 @@ pub fn host_hold(len: usize) -> Option<usize> {
 /// than dropped (what they hold is its parent's, and a drop would let go
 /// of it in the system's state). A table one of the parent's threads held
 /// at the copy is held for good in the child: a failure, said.
-pub(crate) fn fork_forget<T>(m: &std::sync::Mutex<T>, fresh: T, what: &str) {
+pub fn fork_forget<T>(m: &std::sync::Mutex<T>, fresh: T, what: &str) {
     let mut g = match m.try_lock() {
         Ok(g) => g,
         Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),

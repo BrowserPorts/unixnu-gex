@@ -6477,7 +6477,10 @@ pub extern "C" fn gex_adopt_vma_blob(ptr: u32, len: u32) -> i32 {
                 Some((id, off))
             };
             ADOPTED_TOP.fetch_max(end, std::sync::atomic::Ordering::Release);
-            mm.lock().adopt(start, end, prot, &name, code);
+            // A Darwin fork's child has its map from its carry.
+            if !darwin::FORK_MAPPED.load(std::sync::atomic::Ordering::Acquire) {
+                mm.lock().adopt(start, end, prot, &name, code);
+            }
         }
         0
     }
@@ -8556,7 +8559,7 @@ fn park_until_ready() {
     // A Darwin posix_spawn's child its call staged (`darwin::spawn_stage`):
     // the page starts it from this Worker's run loop, which a sleep here
     // would never reach, and the call's wait is for that child's start.
-    if darwin::spawn_staged() {
+    if darwin::spawn_staged() || fork_staged() {
         return;
     }
     waitq::park();
@@ -9622,6 +9625,12 @@ fn syscall_entry(ctx: i32, pc: i64) {
         // waits for its start there (`darwin::spawn_stage`).
         let outcome = match outcome {
             SyscallOutcome::DarwinSpawn { pid_addr } => match darwin::spawn_stage(h, &mut gm, pid_addr) {
+                Some(op) => SyscallOutcome::Blocking(op),
+                None => SyscallOutcome::Continue,
+            },
+            // A Darwin fork's child, for a Worker of its own: the call
+            // waits for its task's start there (`darwin::fork_stage`).
+            SyscallOutcome::SpawnProcess { pid, .. } if h.kernel.darwin => match darwin::fork_stage(h, &mut gm, pid, pc as u64) {
                 Some(op) => SyscallOutcome::Blocking(op),
                 None => SyscallOutcome::Continue,
             },
@@ -11672,6 +11681,7 @@ pub extern "C" fn gex_fork_pending() -> i32 {
     let f = FORK.with(|f| f.replace([0; 6]));
     if f[0] != 0 {
         CLAIMED_FORK.with(|c| c.set([f[1], f[2], f[3], f[4], f[5]]));
+        darwin::fork_claimed();
     }
     f[0] as i32
 }
@@ -12556,6 +12566,18 @@ pub extern "C" fn gex_adopt_child(
     // foreground group took a SIGHUP one command in. The child's own ends are
     // opened for it by `stage_fork_fds`, so the copy is leaked rather than
     // dropped -- into memory that is this process's own image anyway.
+    // A Darwin fork's child: the copied kernel statics its own before
+    // anything of its kernel is made, and its reference to its parent's
+    // shared region (`vm_shared_region_get` of the parent's), from the
+    // parent's kernel the copy holds.
+    let darwin_fork = darwin::fork_carried();
+    let mut region = None;
+    if darwin_fork {
+        darwin::fork_child_reset(pid);
+        if gex_has_host() != 0 {
+            region = with_own_host(|h| h.kernel.darwin_shared_region.as_ref().map(|r| r.for_child(pid)));
+        }
+    }
     if gex_has_host() != 0 {
         forget_copied_host();
     }
@@ -12576,6 +12598,9 @@ pub extern "C" fn gex_adopt_child(
         darwin::install_disk0();
     }
     set_host(child_host(pid, ctx_addr, pc, sp, tls, brk));
+    if darwin_fork {
+        with_own_host(|h| darwin::fork_child_start(h, region));
+    }
     pc
 }
 

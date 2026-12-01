@@ -444,9 +444,10 @@ pub fn put_task(t: &Task, p: &mut Put) -> Vec<&'static str> {
 /// ([`crate::mem::MemoryMap::put_fork`]), its parent's map by inheritance
 /// (`plan`, which the child's map follows once it has its parent's pages),
 /// and what of its kernel a fork copies: its thread's id and TSD base,
-/// dyld's image info range, and its program's path, arguments and
-/// environment. The parts that do not cross, named.
-pub fn put_fork(child: &crate::syscalls::Kernel, plan: &[super::vmshare::ForkRange], p: &mut Put) -> Vec<String> {
+/// dyld's image info range, its parent's shared region's environment
+/// (`region`, which the child's reference is to), and its program's path,
+/// arguments and environment. The parts that do not cross, named.
+pub fn put_fork(child: &crate::syscalls::Kernel, plan: &[super::vmshare::ForkRange], region: Option<super::shregion::Env>, p: &mut Put) -> Vec<String> {
     use super::vmshare::Inherit;
     let mut lost: Vec<String> = put_task(&child.dtask, p).into_iter().map(|f| format!("its task's {f}")).collect();
     lost.extend(child.dtask.vm.put_fork(p).into_iter().map(|o| format!("its map's {o}")));
@@ -467,6 +468,12 @@ pub fn put_fork(child: &crate::syscalls::Kernel, plan: &[super::vmshare::ForkRan
     p.u64(t.tsd());
     p.u64(child.darwin_dyld_infos);
     p.u64(child.darwin_dyld_infos_size);
+    p.opt(region, |p, e| {
+        p.i32(e.cputype);
+        p.i32(e.cpu_subtype);
+        p.bool(e.is_64bit);
+        p.bool(e.driverkit);
+    });
     p.bytes(child.exe_path.as_bytes());
     for list in [&child.argv, &child.envp] {
         p.len(list.len());
@@ -487,6 +494,7 @@ pub struct Forked {
     pub tsd: u64,
     pub dyld_infos: u64,
     pub dyld_infos_size: u64,
+    pub region: Option<super::shregion::Env>,
     pub exe_path: String,
     pub argv: Vec<String>,
     pub envp: Vec<String>,
@@ -494,14 +502,14 @@ pub struct Forked {
     pub lost: Vec<String>,
 }
 
-pub fn take_fork(g: &mut Get<'_>, mm: &mut crate::mem::MemoryMap, open: &mut dyn FnMut(&str) -> Option<Arc<crate::file::OpenFile>>) -> Result<Forked, Bad> {
+pub fn take_fork(g: &mut Get<'_>, mm: &crate::mem::Mm, open: &mut dyn FnMut(&str, bool) -> Option<Arc<crate::file::OpenFile>>) -> Result<Forked, Bad> {
     use super::vmshare::{ForkRange, Inherit};
     let mut task = get_task(g)?;
     let (entries, lost) = super::vm::Entries::take_fork(g, open)?;
     task.vm = entries;
     let mut task = task.with_wire_ledger();
     task.vm.jit_entry_exists = false;
-    mm.take_fork(g)?;
+    mm.lock().take_fork(g)?;
     let n = g.len()?;
     let mut plan = Vec::with_capacity(n.min(1 << 16));
     for _ in 0..n {
@@ -516,6 +524,7 @@ pub fn take_fork(g: &mut Get<'_>, mm: &mut crate::mem::MemoryMap, open: &mut dyn
     }
     let text = |g: &mut Get<'_>| -> Result<String, Bad> { String::from_utf8(g.bytes()?).map_err(|_| g.bad("a string")) };
     let (thread_id, tsd, dyld_infos, dyld_infos_size) = (g.u64()?, g.u64()?, g.u64()?, g.u64()?);
+    let region = g.opt(|g| Ok(super::shregion::Env { cputype: g.i32()?, cpu_subtype: g.i32()?, is_64bit: g.bool()?, driverkit: g.bool()? }))?;
     let exe_path = text(g)?;
     let mut lists = [Vec::new(), Vec::new()];
     for list in lists.iter_mut() {
@@ -524,7 +533,7 @@ pub fn take_fork(g: &mut Get<'_>, mm: &mut crate::mem::MemoryMap, open: &mut dyn
         }
     }
     let [argv, envp] = lists;
-    Ok(Forked { task, plan, thread_id, tsd, dyld_infos, dyld_infos_size, exe_path, argv, envp, lost })
+    Ok(Forked { task, plan, thread_id, tsd, dyld_infos, dyld_infos_size, region, exe_path, argv, envp, lost })
 }
 
 /// The task [`put_task`] put.
@@ -744,18 +753,18 @@ mod tests {
         let plan = k.darwin_fork_plan();
         let child = k.fork_kernel();
         let mut p = Put::default();
-        let lost = put_fork(&child, &plan, &mut p);
+        let lost = put_fork(&child, &plan, Some(super::super::shregion::Env::arm64(false)), &mut p);
         assert!(lost.is_empty(), "{lost:?}");
-        let mut mm = crate::mem::MemoryMap::new(0);
+        let mm = crate::mem::Mm::new(crate::mem::MemoryMap::new(0));
         let g = &mut Get::new(&p.0);
-        let f = take_fork(g, &mut mm, &mut |_| None).unwrap();
+        let f = take_fork(g, &mm, &mut |_, _| None).unwrap();
         assert!(g.done() && f.lost.is_empty());
         assert_eq!(f.plan, plan);
         assert_eq!((f.task.uniqueid, f.task.task_uniqueid, f.task.original_ppid), (child.dtask.uniqueid, child.dtask.task_uniqueid, child.dtask.original_ppid));
         assert_eq!(f.task.vm.lock().pieces_at(base, base + 4 * P), child.dtask.vm.lock().pieces_at(base, base + 4 * P));
-        assert_eq!(mm.vmas().iter().map(|v| (v.start, v.end, v.prot)).collect::<Vec<_>>(), child.mem.lock().vmas().iter().map(|v| (v.start, v.end, v.prot)).collect::<Vec<_>>());
+        assert_eq!(mm.lock().vmas().iter().map(|v| (v.start, v.end, v.prot)).collect::<Vec<_>>(), child.mem.lock().vmas().iter().map(|v| (v.start, v.end, v.prot)).collect::<Vec<_>>());
         assert_eq!((f.thread_id, f.tsd), (child.signals.thread().darwin_id(), child.signals.thread().tsd()));
-        assert_eq!((f.dyld_infos, f.dyld_infos_size), (0x1_8000_0000, 0x1000));
+        assert_eq!((f.dyld_infos, f.dyld_infos_size, f.region), (0x1_8000_0000, 0x1000, Some(super::super::shregion::Env::arm64(false))));
         assert_eq!((f.exe_path.as_str(), f.argv.clone(), f.envp.clone()), ("/prog", k.argv.clone(), k.envp.clone()));
     }
 

@@ -4262,6 +4262,9 @@ export class Gex {
     this.#windowsSpace = child.windowsSpace ?? 0;
     this.#noPlace = child.placeWindow === 0 ? [0, 0] : null;
     this.#forkChild = true;
+    // A Darwin process's child: its translator and layout switches before
+    // anything is translated (`attach`).
+    this.#darwin = !!child.darwin;
     this.#inheritedEnds = child.image.map((r) => [r.at, Math.max(r.end ?? 0, r.at + imageLen(r))]);
     await this.attach(shimWasm, guestWasm);
     step(`instantiated, ${live()} non-zero bytes in the context`);
@@ -4309,6 +4312,21 @@ export class Gex {
     // And the signal state, umask and limits, which `gex_adopt_child` builds
     // the kernel with.
     if (child.state?.length && e.gex_set_child_state) this.#putBytes(child.state, e.gex_set_child_state);
+    // A Darwin fork's child: what its parent's call made of it (darwin.rs
+    // `fork_stage`), which `gex_adopt_child` takes up.
+    if (child.darwinFork?.length) {
+      if (!e.gex_darwin_adopt_fork) throw new Error('a Darwin fork\'s child, and this runtime\'s shim takes up none (no gex_darwin_adopt_fork)');
+      this.#putBytes(child.darwinFork, e.gex_darwin_adopt_fork);
+    }
+    // The system it joins, from the page's payload, as its parent's
+    // Worker had it.
+    if (this.#darwin) {
+      for (const [name, bytes] of Object.entries(Gex.darwin?.boot ?? {})) this.#putDarwinBootFile(name, bytes);
+      e.gex_darwin_set_strict(Gex.darwin?.strict ? 1 : 0);
+    }
+    // Its thread calls run on a Worker of the process's own when the page
+    // can start one (`#darwinCalls`), as its parent's do.
+    if (this.#darwin && isShared(this.#memory.buffer) && !(SP_CODE && single.on) && typeof this.#env.spawnThread === 'function') e.gex_darwin_runs_thread_calls();
     const entry = e.gex_adopt_child(
       child.pid,
       child.ctx,
@@ -4498,6 +4516,9 @@ export class Gex {
       }
       step(bad ? `${bad} of ${child.image.length} regions differ` : 'image verified');
     }
+    // A Darwin fork's child's thread calls, on a Worker of the process's
+    // own, as its parent's run on one (`#darwinCalls`).
+    if (this.#darwin && e.gex_darwin_calls_take?.()) await this.#darwinCalls(child.pid);
     step('running');
     return entry;
   }
@@ -4969,6 +4990,16 @@ export class Gex {
       compat: e.gex_compat?.() ?? 0,
       // A wasm32 program's entry: the child installs the same module.
       wasm32: e.gex_wasmprog_entry?.() ?? 0n,
+      // A Darwin process's: its Workers translate for the Darwin layout
+      // (the host's `#darwinOf`), and what its call made of the child goes
+      // with it (darwin.rs `fork_stage`).
+      darwin: this.#darwin,
+      darwinFork: (() => {
+        const n = e.gex_fork_darwin_len?.() >>> 0;
+        if (!n) return null;
+        const at = e.gex_fork_darwin_ptr() >>> 0;
+        return this.#bytes().slice(at, at + n);
+      })(),
       // And where its module sits in the function table: the child's copy
       // of the data holds function pointers for that base.
       wasm32Base: e.gex_wasmprog_base?.() ?? 0,

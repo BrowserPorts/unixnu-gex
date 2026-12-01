@@ -412,6 +412,7 @@ impl Entries {
                         p.u64(b);
                         p.u64(c);
                         p.bytes(v.path().as_bytes());
+                        p.bool(v.writable());
                     }
                     super::vmobject::Pager::Anon => p.u8(0),
                 }
@@ -427,10 +428,11 @@ impl Entries {
     }
 
     /// The entries [`Entries::put_fork`] put, each object made again here
-    /// (a file's opened by `open` at its path, the same host file): the
+    /// (a file's opened by `open` at its path, for writing when its
+    /// mappings' open was, the same host file): the
     /// entries, and what could not be made (its entries then map the
     /// task's own memory, as an entry naming no object does).
-    pub fn take_fork(g: &mut super::ipc::wire::Get<'_>, open: &mut dyn FnMut(&str) -> Option<std::sync::Arc<crate::file::OpenFile>>) -> Result<(Entries, Vec<String>), super::ipc::wire::Bad> {
+    pub fn take_fork(g: &mut super::ipc::wire::Get<'_>, open: &mut dyn FnMut(&str, bool) -> Option<std::sync::Arc<crate::file::OpenFile>>) -> Result<(Entries, Vec<String>), super::ipc::wire::Bad> {
         let user_wire_limit = g.opt(|g| g.u64())?;
         let user_wire_size = g.u64()?;
         let n = g.len()?;
@@ -452,7 +454,8 @@ impl Entries {
                 1 => {
                     let key = (g.u64()?, g.u64()?, g.u64()?);
                     let path = String::from_utf8(g.bytes()?).map_err(|_| g.bad("a file's path"))?;
-                    match open(&path).filter(|f| f.handle.host_id() == Some(key)) {
+                    let writable = g.bool()?;
+                    match open(&path, writable).filter(|f| f.handle.host_id() == Some(key)) {
                         Some(f) => super::ubc::object_of(&f),
                         None => {
                             lost.push(format!("object {id} (the file {path}, which does not open there as the same file)"));
@@ -965,7 +968,7 @@ mod tests {
         let lost = e.put_fork(&mut p);
         assert_eq!(lost, vec![format!("object {held} (its pages held apart from every task's memory)")]);
         let g = &mut super::super::ipc::wire::Get::new(&p.0);
-        let (c, lost) = Entries::take_fork(g, &mut |_| None).unwrap();
+        let (c, lost) = Entries::take_fork(g, &mut |_, _| None).unwrap();
         assert!(g.done() && lost.is_empty());
         let (want, got) = (e.lock().pieces_at(0, 8 * K), c.lock().pieces_at(0, 8 * K));
         assert_eq!(want.len(), got.len());

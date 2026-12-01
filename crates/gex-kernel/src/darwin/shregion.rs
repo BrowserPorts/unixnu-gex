@@ -1830,6 +1830,26 @@ impl Kernel {
     /// 1 the page kernel's own, the region the boot's launchd mapped
     /// ([`Kernel::darwin_boot_shared_region`], the cache at `dir`, `main`)
     /// is made here, and given back as the system's.
+    /// A fork's child in the page, in a Worker of its own whose kernel has
+    /// none of its parent's regions: its reference to its parent's region
+    /// (`vm_shared_region_get` of the parent's), the region for the
+    /// parent's environment `env`, its contents the system's as they are,
+    /// taken up here. Only the system's default arm64 region's contents
+    /// are the system's.
+    pub fn darwin_fork_child_region(&mut self, env: Env) -> Result<(), String> {
+        if env != Env::arm64(false) {
+            return Err(format!("{env:?}'s region, whose contents the system does not keep"));
+        }
+        let hold = RegionHold::take("fork");
+        let Some(r) = lookup(env, Some(self.pid)) else { return Err("no shared region for arm64".into()) };
+        match hold.bytes().map(<[u8]>::to_vec) {
+            Some(b) if !b.is_empty() => self.darwin_region_take_up(r.region(), &b)?,
+            _ => return Err("the system's region has no contents, which the parent's mapping has".into()),
+        }
+        self.darwin_shared_region = Some(r);
+        Ok(())
+    }
+
     pub fn darwin_page_shared_region(&mut self, dir: &str, main: &str) -> Result<(), String> {
         let mut hold = RegionHold::take("exec");
         let Some(b) = hold.bytes().map(<[u8]>::to_vec) else { return self.darwin_boot_shared_region(dir, main) };

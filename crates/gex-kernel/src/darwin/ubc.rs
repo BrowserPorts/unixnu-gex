@@ -81,6 +81,11 @@ impl Vnode {
         self.file().path.clone()
     }
 
+    /// Whether the open its pages are mapped from can write.
+    pub(crate) fn writable(&self) -> bool {
+        self.file().writable
+    }
+
     /// The file's size as the pager sees it: the change in progress's,
     /// where it is smaller.
     fn size(&self, resizing: Option<u64>) -> u64 {

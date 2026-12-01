@@ -966,15 +966,19 @@ pub enum Value {
     /// What the system had mounted at start ([`super::super::kern::BootState`]):
     /// 1 for the kernel's mounts alone (launchd is pid 1).
     BootKernel = 6,
+    /// What the boot has said once for the system ([`said_once`]), a bit
+    /// each.
+    BootSaid = 7,
 }
 
 /// The values this kernel holds for the system's: each set or not.
-static VALUES: std::sync::Mutex<[Option<u64>; 7]> = std::sync::Mutex::new([None; 7]);
+static VALUES: std::sync::Mutex<[Option<u64>; 8]> = std::sync::Mutex::new([None; 8]);
 
 /// Value `which`: the global kernel's, where it holds the system's state,
 /// after `how` (0 read, 1 set to `v`, 2 set to `v` unless set before, 3 or
 /// `v` into it, 4 and `v` into it; an or or an and of a value not set is
-/// one of 0); none elsewhere (the caller's own is the system's).
+/// one of 0), or with `how` 5 `v` or'd into it and what it was before
+/// answered; none elsewhere (the caller's own is the system's).
 pub(crate) fn value(which: Value, how: u8, v: u64) -> Option<u64> {
     let r = remote()?;
     let mut req = vec![which as u8, how];
@@ -982,6 +986,25 @@ pub(crate) fn value(which: Value, how: u8, v: u64) -> Option<u64> {
     let mut o = [0u8; 8];
     call(r, op::VALUE, &req, &mut o);
     Some(u64::from_le_bytes(o))
+}
+
+/// What the boot says of the system once ([`Value::BootSaid`]'s bits).
+pub mod said {
+    /// The device facts that stand in until measured ([`super::super::storage::unmeasured`]).
+    pub const UNMEASURED: u64 = 1;
+    /// The disk0 image's stand-in ([`super::super::disknode::install`]).
+    pub const DISK0: u64 = 2;
+}
+
+/// Whether the system has not said `bit` yet ([`said`]), which it has from
+/// here on: in the page, each process's Worker boots the system again, and
+/// what the boot says it says once for all of them; natively the one boot
+/// says it.
+pub fn said_once(bit: u64) -> bool {
+    match value(Value::BootSaid, 5, bit) {
+        Some(before) => before & bit == 0,
+        None => true,
+    }
 }
 
 /// Set value `which` as this kernel holds it for the system (the global
@@ -1167,10 +1190,16 @@ pub fn serve(op: u32, req: &[u8], out: &mut [u8]) -> i64 {
             32
         }
         op::VALUE => {
-            let (Some(&which @ (0..=6)), Some(&how @ (0..=4)), 10, 8..) = (req.first(), req.get(1), req.len(), out.len()) else { return -EINVAL };
+            let (Some(&which @ (0..=7)), Some(&how @ (0..=5)), 10, 8..) = (req.first(), req.get(1), req.len(), out.len()) else { return -EINVAL };
             let v = u64::from_le_bytes(req[2..10].try_into().unwrap());
             let mut t = VALUES.lock().unwrap_or_else(|e| e.into_inner());
             let slot = &mut t[which as usize];
+            if how == 5 {
+                let before = slot.unwrap_or(0);
+                *slot = Some(before | v);
+                out[..8].copy_from_slice(&before.to_le_bytes());
+                return 8;
+            }
             match how {
                 1 => *slot = Some(v),
                 2 => {
@@ -1544,8 +1573,21 @@ mod tests {
         assert_eq!(u64::from_le_bytes(o), 7);
         call(r, op::VALUE, &req(0, 0), &mut o);
         assert_eq!(u64::from_le_bytes(o), 7);
-        assert_eq!(serve(op::VALUE, &[7, 0, 0, 0, 0, 0, 0, 0, 0, 0], &mut o), -22);
-        assert_eq!(serve(op::VALUE, &[0, 5, 0, 0, 0, 0, 0, 0, 0, 0], &mut o), -22);
+        assert_eq!(serve(op::VALUE, &[8, 0, 0, 0, 0, 0, 0, 0, 0, 0], &mut o), -22);
+        assert_eq!(serve(op::VALUE, &[0, 6, 0, 0, 0, 0, 0, 0, 0, 0], &mut o), -22);
+        // What the boot says once: the first to ask says it, each bit
+        // apart.
+        let said = |bit: u64| {
+            let mut b = vec![Value::BootSaid as u8, 5];
+            b.extend_from_slice(&bit.to_le_bytes());
+            let mut o = [0u8; 8];
+            call(r, op::VALUE, &b, &mut o);
+            u64::from_le_bytes(o) & bit == 0
+        };
+        assert!(said(said::UNMEASURED));
+        assert!(!said(said::UNMEASURED));
+        assert!(said(said::DISK0));
+        assert!(!said(said::DISK0));
         assert_eq!(serve(op::VALUE, &[0, 0], &mut o), -22);
         // The boot region's slide: the first process's draw is every
         // process's.

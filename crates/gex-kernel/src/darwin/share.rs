@@ -307,6 +307,10 @@ pub mod op {
     /// ([`crate::proc::ProcTable::set_end`]): the request its pid, the
     /// value it gave `exit()` and its real uid.
     pub const SET_END: u32 = 99;
+    /// A jetsam kill of a process in the system's table
+    /// ([`crate::proc::ProcTable::jetsam_kill`]): the request its pid, its
+    /// termination bits and its encoded exit reason.
+    pub const JETSAM_KILL: u32 = 100;
 }
 
 /// Pid 1, Darwin's first process, in the kernel's group and session in
@@ -374,6 +378,17 @@ pub(crate) fn child_end_take(pid: i32) -> Option<crate::proc::ChildEnd> {
         xhighbits: o[13],
         stopped: o[14] != 0,
     })
+}
+
+/// Process `pid`'s jetsam kill, with termination bits `flags` and exit
+/// reason `note`, in the system's table ([`op::JETSAM_KILL`]).
+pub(crate) fn jetsam_kill(pid: i32, flags: u32, note: &crate::signal::Note) {
+    let r = remote().expect("a jetsam kill through the global kernel");
+    let b = super::reason::note_encode(note).expect("a jetsam kill's reason is an os_reason");
+    let mut req = pid.to_le_bytes().to_vec();
+    req.extend_from_slice(&flags.to_le_bytes());
+    req.extend_from_slice(&b);
+    call(r, op::JETSAM_KILL, &req, &mut []);
 }
 
 /// What ending process `pid` says of itself, in the system's table
@@ -1354,6 +1369,12 @@ pub fn serve(op: u32, req: &[u8], out: &mut [u8]) -> i64 {
                 }
             }
         }
+        op::JETSAM_KILL => {
+            let (Some(p), 9..) = (system_procs(), req.len()) else { return -EINVAL };
+            let Some(n) = super::reason::note_decode(&req[8..]) else { return -EINVAL };
+            p.jetsam_kill(i32::from_le_bytes(req[..4].try_into().unwrap()), u32::from_le_bytes(req[4..8].try_into().unwrap()), n);
+            0
+        }
         op::SET_END => {
             let (Some(p), 12) = (system_procs(), req.len()) else { return -EINVAL };
             let w = |i: usize| u32::from_le_bytes(req[i * 4..i * 4 + 4].try_into().unwrap());
@@ -1911,7 +1932,7 @@ mod tests {
 
     #[test]
     fn every_call_has_a_number_of_its_own() {
-        let mut all = vec![op::NEXT, op::ORIGIN, op::SYSTEM_STRING, op::TC_SET_STATIC, op::TC_QUERY, op::TC_HAS_UUID, op::TC_LOAD, op::TC_BOOT_LOADED, op::TC_MARK_LOADED, op::CO_FORK, op::CO_ADOPT_CORPSE, op::CO_EXEC, op::CO_MEMBERSHIP, op::CO_THREAD_GROUP, op::CO_PRIVILEGED, op::CO_LEADER, op::CO_TASK_TERMINATED, op::CO_ACTIVATE, op::CO_RELEASE, op::CO_PLACE, op::CO_LIST, op::CO_CREATE, op::CO_TERMINATE, op::CO_KIND, op::CO_SET_NAME, op::HELD_CLAIM, op::HELD_HOLDER, op::HELD_LET_GO, op::HELD_ANY, op::HELD_TOUCH, op::HELD_COUNT, op::VALUE, op::BOOT_PAYLOAD, op::DEV_TIMES, op::MAILBOX_PUT, op::MAILBOX_TAKE, op::IPC_TAKE, op::IPC_PUT, op::IPC_LOST, op::WHOLE_TAKE, op::WHOLE_PUT, op::SCHED, op::PROC_SEED, op::RECORD_PUT, op::RECORD_GET, op::RECORD_EXITED, op::CHANGE_POST, op::CHANGE_TAKE, op::CHANGE_DONE, op::CHANGE_STATE, op::JOB_SET, op::DWAIT, op::SPAWN_ACK, op::SPAWN_TAKE, op::EXECED, op::DSETPGID, op::SPAWN_POLICY, op::NX, op::VNUSE, op::VNUSE_BUSY, op::PROC_LIST, op::PNOTE_LISTEN, op::PNOTE_FORGET, op::PNOTE_POST, op::PNOTE_TAKE, op::CHILD_END_TAKE, op::XHIGHBITS_TAKE, op::UID_NICE, op::STOPPED_TO_PARENT, op::SET_NICE, op::XSTAT, op::LTERM, op::SET_END];
+        let mut all = vec![op::NEXT, op::ORIGIN, op::SYSTEM_STRING, op::TC_SET_STATIC, op::TC_QUERY, op::TC_HAS_UUID, op::TC_LOAD, op::TC_BOOT_LOADED, op::TC_MARK_LOADED, op::CO_FORK, op::CO_ADOPT_CORPSE, op::CO_EXEC, op::CO_MEMBERSHIP, op::CO_THREAD_GROUP, op::CO_PRIVILEGED, op::CO_LEADER, op::CO_TASK_TERMINATED, op::CO_ACTIVATE, op::CO_RELEASE, op::CO_PLACE, op::CO_LIST, op::CO_CREATE, op::CO_TERMINATE, op::CO_KIND, op::CO_SET_NAME, op::HELD_CLAIM, op::HELD_HOLDER, op::HELD_LET_GO, op::HELD_ANY, op::HELD_TOUCH, op::HELD_COUNT, op::VALUE, op::BOOT_PAYLOAD, op::DEV_TIMES, op::MAILBOX_PUT, op::MAILBOX_TAKE, op::IPC_TAKE, op::IPC_PUT, op::IPC_LOST, op::WHOLE_TAKE, op::WHOLE_PUT, op::SCHED, op::PROC_SEED, op::RECORD_PUT, op::RECORD_GET, op::RECORD_EXITED, op::CHANGE_POST, op::CHANGE_TAKE, op::CHANGE_DONE, op::CHANGE_STATE, op::JOB_SET, op::DWAIT, op::SPAWN_ACK, op::SPAWN_TAKE, op::EXECED, op::DSETPGID, op::SPAWN_POLICY, op::NX, op::VNUSE, op::VNUSE_BUSY, op::PROC_LIST, op::PNOTE_LISTEN, op::PNOTE_FORGET, op::PNOTE_POST, op::PNOTE_TAKE, op::CHILD_END_TAKE, op::XHIGHBITS_TAKE, op::UID_NICE, op::STOPPED_TO_PARENT, op::SET_NICE, op::XSTAT, op::LTERM, op::SET_END, op::JETSAM_KILL];
         let n = all.len();
         all.sort_unstable();
         all.dedup();

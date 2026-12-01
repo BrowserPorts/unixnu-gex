@@ -401,3 +401,9 @@ impl Kernel {
         None
     }
 }
+
+/// A forked child's Worker (the page), its memory a copy of its parent's:
+/// no named semaphores of its own (the system's are elsewhere).
+pub(crate) fn fork_reset() {
+    crate::fork_forget(&NAMES, BTreeMap::new(), "its named semaphores");
+}

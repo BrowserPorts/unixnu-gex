@@ -727,6 +727,16 @@ impl Kernel {
     }
 }
 
+
+/// A forked child's Worker (the page), its memory a copy of its parent's:
+/// no shutdown of its own in progress.
+pub(crate) fn fork_reset() {
+    IN_SHUTDOWN.store(false, std::sync::atomic::Ordering::Release);
+    FINAL_STAGE.store(false, std::sync::atomic::Ordering::Release);
+    crate::fork_forget(&SD_LOG, None, "its shutdown log");
+    SD_LOG_OFFSET.store(0, std::sync::atomic::Ordering::Release);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

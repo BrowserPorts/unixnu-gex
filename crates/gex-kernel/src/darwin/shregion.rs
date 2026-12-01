@@ -1851,6 +1851,14 @@ impl Kernel {
     }
 }
 
+
+/// A forked child's Worker (the page), its memory a copy of its parent's:
+/// none of the system's regions held for it (its parent holds those); its parent's region it takes a reference of (`darwin_inherit_region`).
+pub(crate) fn fork_reset() {
+    crate::fork_forget(&STAND_IN, Vec::new(), "the stand-in regions held for the system");
+    crate::fork_forget(&SYSTEM_REF, None, "the system's region held for it");
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

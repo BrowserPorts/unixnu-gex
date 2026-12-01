@@ -3435,6 +3435,15 @@ fn get_termios(g: &mut super::ipc::wire::Get<'_>) -> Result<Termios, super::ipc:
     Ok(Termios { iflag, oflag, cflag, lflag, cc, ispeed, ospeed })
 }
 
+
+/// A forked child's Worker (the page), its memory a copy of its parent's:
+/// no waits on a terminal, and no wakeups owed.
+pub(crate) fn fork_reset() {
+    crate::fork_forget(&SYNC_WAKES, None, "its terminal waits");
+    crate::fork_forget(&REMOTE_SYNC_WAKES, Vec::new(), "its terminal wakeups owed");
+    crate::fork_forget(&REMOTE_WAKES, Vec::new(), "its terminal wakeups owed");
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

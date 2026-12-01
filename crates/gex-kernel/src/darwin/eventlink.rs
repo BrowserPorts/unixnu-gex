@@ -129,8 +129,9 @@ fn wake(end: &mut End, how: u8) -> u64 {
 }
 
 /// The eventlinks by number, as their ports name them.
+static BASES: OnceLock<Mutex<HashMap<u64, Arc<Base>>>> = OnceLock::new();
+
 fn bases() -> &'static Mutex<HashMap<u64, Arc<Base>>> {
-    static BASES: OnceLock<Mutex<HashMap<u64, Arc<Base>>>> = OnceLock::new();
     BASES.get_or_init(Default::default)
 }
 
@@ -418,5 +419,13 @@ impl Kernel {
     /// The call that answers at once.
     pub(crate) fn darwin_eventlink_call(&mut self, raw: u64, a: &[u64; 6]) -> Option<u64> {
         (raw == sys::MACH_EVENTLINK_SIGNAL).then(|| self.darwin_eventlink_signal(a[0] as u32))
+    }
+}
+
+/// A forked child's Worker (the page), its memory a copy of its parent's:
+/// none of its parent's kernel objects (each is its port's, its parent's).
+pub(crate) fn fork_reset() {
+    if let Some(m) = BASES.get() {
+        crate::fork_forget(m, HashMap::new(), "its eventlinks");
     }
 }

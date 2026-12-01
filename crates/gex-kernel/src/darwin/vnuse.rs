@@ -151,6 +151,13 @@ pub(crate) fn system_exited(pid: i32) {
     });
 }
 
+
+/// A forked child's Worker (the page), its memory a copy of its parent's:
+/// its holds none yet (each told as it is made again).
+pub(crate) fn fork_reset() {
+    crate::fork_forget(&HOLDS, BTreeMap::new(), "its vnode uses");
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -718,6 +718,46 @@ pub fn host_hold(len: usize) -> Option<usize> {
 }
 
 /// [`set_host_hold`]'s `unhold`.
+/// A forked child's copy of a table its parent's process kept (the page,
+/// where a fork's child's memory starts as a copy of its parent's), made
+/// the new process's: `fresh` in it, the copy's contents forgotten rather
+/// than dropped (what they hold is its parent's, and a drop would let go
+/// of it in the system's state). A table one of the parent's threads held
+/// at the copy is held for good in the child: a failure, said.
+pub(crate) fn fork_forget<T>(m: &std::sync::Mutex<T>, fresh: T, what: &str) {
+    let mut g = match m.try_lock() {
+        Ok(g) => g,
+        Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => panic!("gex: a forked child's copy of {what} was held by one of its parent's threads as its memory was copied"),
+    };
+    std::mem::forget(std::mem::replace(&mut *g, fresh));
+}
+
+#[cfg(test)]
+mod fork_forget_tests {
+    use std::sync::{Arc, Mutex};
+
+    /// The copy's contents are forgotten, not dropped: what they hold
+    /// stays held.
+    #[test]
+    fn a_forked_copy_is_forgotten_not_dropped() {
+        let held = Arc::new(());
+        let m = Mutex::new(vec![Arc::clone(&held)]);
+        super::fork_forget(&m, Vec::new(), "a table");
+        assert!(m.lock().unwrap().is_empty());
+        assert_eq!(Arc::strong_count(&held), 2, "the copy's reference not let go");
+    }
+
+    /// A table held at the copy is a failure, said.
+    #[test]
+    #[should_panic(expected = "held by one of its parent's threads")]
+    fn a_table_held_at_the_copy_fails() {
+        let m = Mutex::new(1);
+        let _g = m.lock().unwrap();
+        super::fork_forget(&m, 0, "a table");
+    }
+}
+
 pub fn host_unhold(addr: usize, len: usize) {
     if let Some((_, unhold)) = HOST_HOLD.get() {
         unhold(addr, len);

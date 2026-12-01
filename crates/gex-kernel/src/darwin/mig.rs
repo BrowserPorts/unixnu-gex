@@ -2772,3 +2772,9 @@ fn client_property_bin_buf(k: &mut Kernel, req: &Kmsg, c: &super::iokit::UserCli
         r
     }
 }
+
+/// A forked child's Worker (the page), its memory a copy of its parent's:
+/// no replies owed.
+pub(crate) fn fork_reset() {
+    crate::fork_forget(&LATER, std::collections::BTreeMap::new(), "its replies owed");
+}

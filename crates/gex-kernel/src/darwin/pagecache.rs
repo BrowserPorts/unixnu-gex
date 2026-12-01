@@ -788,6 +788,13 @@ pub(crate) fn reset() {
     *CACHE.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
+
+/// A forked child's Worker (the page), its memory a copy of its parent's:
+/// no file's pages cached by its opens (a cached object's writers are its opens').
+pub(crate) fn fork_reset() {
+    crate::fork_forget(&CACHE, None, "its page cache");
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

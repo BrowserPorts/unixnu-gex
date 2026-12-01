@@ -1150,6 +1150,13 @@ impl super::IpcShared {
     }
 }
 
+
+/// A forked child's Worker (the page), its memory a copy of its parent's:
+/// its task's key none yet (its check-out gives it one).
+pub(crate) fn fork_reset() {
+    OWN_KEY.store(0, std::sync::atomic::Ordering::Release);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

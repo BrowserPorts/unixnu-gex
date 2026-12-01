@@ -328,3 +328,11 @@ fn grow(t: &Task, v: &Vnode, id: u64, size: u64) {
         }
     });
 }
+
+/// A forked child's Worker (the page), its memory a copy of its parent's:
+/// no process table noted yet.
+pub(crate) fn fork_reset() {
+    if let Some(m) = PROCS.get() {
+        crate::fork_forget(m, Weak::new(), "the process table its mappings are walked in");
+    }
+}

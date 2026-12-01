@@ -157,9 +157,10 @@ struct Queues {
     nonvolatile: u64,
 }
 
+static QUEUES: OnceLock<Mutex<Queues>> = OnceLock::new();
+
 fn queues() -> std::sync::MutexGuard<'static, Queues> {
-    static Q: OnceLock<Mutex<Queues>> = OnceLock::new();
-    Q.get_or_init(|| Mutex::new(Queues { objq: Default::default(), tokens: [0; 3], nonvolatile: 0 })).lock().unwrap_or_else(|e| e.into_inner())
+    QUEUES.get_or_init(|| Mutex::new(Queues { objq: Default::default(), tokens: [0; 3], nonvolatile: 0 })).lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// `vm_purgeable_nonvolatile_enqueue`: object `id`'s purgeable state given
@@ -484,6 +485,15 @@ pub fn stats(target: Option<&Arc<Owner>>, resident: &mut dyn FnMut(u64) -> u64) 
 pub fn volatile_objects() -> Vec<u64> {
     let q = queues();
     q.objq.iter().flat_map(|groups| groups.iter().flat_map(|g| g.iter().copied())).collect()
+}
+
+
+/// A forked child's Worker (the page), its memory a copy of its parent's:
+/// its purgeable queues empty, as its objects are ([`super::vmobject::fork_reset`]).
+pub(crate) fn fork_reset() {
+    if let Some(m) = QUEUES.get() {
+        crate::fork_forget(m, Queues { objq: Default::default(), tokens: [0; 3], nonvolatile: 0 }, "its purgeable queues");
+    }
 }
 
 #[cfg(test)]

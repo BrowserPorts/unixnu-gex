@@ -621,9 +621,10 @@ pub struct Registered {
 }
 
 /// `corpse_tasks`, by the corpse's task key.
+static REGISTRY: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<super::ipc::TaskKey, std::sync::Arc<Registered>>>> = std::sync::OnceLock::new();
+
 fn registry() -> std::sync::MutexGuard<'static, std::collections::HashMap<super::ipc::TaskKey, std::sync::Arc<Registered>>> {
-    static R: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<super::ipc::TaskKey, std::sync::Arc<Registered>>>> = std::sync::OnceLock::new();
-    R.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
+    REGISTRY.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// `task_add_to_corpse_task_list`: task `task`'s corpse, as other tasks'
@@ -1406,9 +1407,10 @@ impl crate::syscalls::Kernel {
 
 /// The corpses whose process's end is not yet published, by pid: their
 /// kernels, held by the corpse ([`hold`]).
+static HELD: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<i32, std::sync::Weak<std::sync::Mutex<crate::syscalls::Kernel>>>>> = std::sync::OnceLock::new();
+
 fn held() -> std::sync::MutexGuard<'static, std::collections::HashMap<i32, std::sync::Weak<std::sync::Mutex<crate::syscalls::Kernel>>>> {
-    static H: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<i32, std::sync::Weak<std::sync::Mutex<crate::syscalls::Kernel>>>>> = std::sync::OnceLock::new();
-    H.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
+    HELD.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// A process's task has ended as its process did
@@ -1468,6 +1470,18 @@ impl crate::syscalls::Kernel {
     /// ([`hold`], [`hold_here`]), not yet ended.
     pub fn darwin_corpse_kept(&self) -> bool {
         self.dtask.corpse.as_ref().is_some_and(|c| c.keep.0.is_some())
+    }
+}
+
+
+/// A forked child's Worker (the page), its memory a copy of its parent's:
+/// no corpses of its own.
+pub(crate) fn fork_reset() {
+    if let Some(m) = REGISTRY.get() {
+        crate::fork_forget(m, Default::default(), "its corpses");
+    }
+    if let Some(m) = HELD.get() {
+        crate::fork_forget(m, Default::default(), "its corpses' kernels");
     }
 }
 

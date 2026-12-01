@@ -39,9 +39,10 @@ struct Registry {
 
 static LISTENERS: AtomicUsize = AtomicUsize::new(0);
 
+static REGISTRY: OnceLock<Mutex<Registry>> = OnceLock::new();
+
 fn registry() -> std::sync::MutexGuard<'static, Registry> {
-    static R: OnceLock<Mutex<Registry>> = OnceLock::new();
-    R.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
+    REGISTRY.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Whether anyone listens.
@@ -87,5 +88,14 @@ pub fn post_exit(pid: i32, hint: u32, detail: u32) {
     let who: Vec<Listener> = registry().by_pid.get(&pid).map(|v| v.iter().map(|(_, f)| Arc::clone(f)).collect()).unwrap_or_default();
     for f in who {
         f(hint, detail);
+    }
+}
+
+/// A forked child's Worker (the page), its memory a copy of its parent's:
+/// no listeners (a kqueue is not inherited).
+pub(crate) fn fork_reset() {
+    LISTENERS.store(0, std::sync::atomic::Ordering::Release);
+    if let Some(m) = REGISTRY.get() {
+        crate::fork_forget(m, Registry::default(), "its note listeners");
     }
 }

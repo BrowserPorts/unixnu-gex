@@ -1237,7 +1237,9 @@ export class ProcessHost {
     return new Promise((resolve, reject) => {
       // A pooled Worker holds the page flavour's runtime and modules: one of
       // the other flavour starts in a Worker of its own.
-      const w = this.#foreign(pid) ? this.#makeWorker() : this.#takeWorker(msg.kind === 'adopt' && !!msg.child?.exec);
+      // A Darwin program's exec runs the Darwin seed, not the runtime a
+      // pooled Worker made ahead (`#preattach`).
+      const w = this.#foreign(pid) ? this.#makeWorker() : this.#takeWorker(msg.kind === 'adopt' && !!msg.child?.exec && !msg.child?.darwin);
       this.#workers.set(pid, w);
       workerRan(w, pid);
       if (pid === 1) this.#first = w;

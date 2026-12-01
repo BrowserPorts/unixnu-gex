@@ -302,7 +302,9 @@ impl Kernel {
     /// ([`crate::pipe::Pipe::pipe_status`]). None for a file that is no
     /// pipe gex keeps (the host's own streams, which the host's XNU
     /// describes); a BSD errno where the salt cannot be drawn.
-    pub(crate) fn darwin_pipe_info(&mut self, file: &OpenFile) -> Result<Option<[u8; PIPE_INFO_SIZE]>, i32> {
+    /// `caller` is the calling process's uid and gid (`kauth_getuid`,
+    /// `kauth_getgid`), whose the info says the pipe is.
+    pub(crate) fn darwin_pipe_info(&mut self, file: &OpenFile, caller: (u32, u32)) -> Result<Option<[u8; PIPE_INFO_SIZE]>, i32> {
         // The end: what names its pipe, its side, what the read side's
         // buffer holds and its MAX_PIPESIZE, and the side's state.
         let (ident, write, count, max, status) = if let Some((pipe, write)) = file.handle.pipe_end() {
@@ -336,8 +338,8 @@ impl Kernel {
         // kauth_getgid).
         b[4..6].copy_from_slice(&((0o010000 | 0o660) as u16).to_le_bytes());
         b[6..8].copy_from_slice(&1u16.to_le_bytes());
-        b[16..20].copy_from_slice(&self.creds.uid().to_le_bytes());
-        b[20..24].copy_from_slice(&self.creds.gid().to_le_bytes());
+        b[16..20].copy_from_slice(&caller.0.to_le_bytes());
+        b[20..24].copy_from_slice(&caller.1.to_le_bytes());
         // nanotime: the access, modification and status change times.
         let now = crate::darwin::time::realtime().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
         for at in [24, 40, 56] {

@@ -53,6 +53,12 @@ impl<T> Part<T> {
     fn elsewhere(v: T, pid: i32, what: &'static str) -> Part<T> {
         Part { v, elsewhere: Some((pid, what)) }
     }
+
+    /// Whether this part is in its process's own memory (the page), which
+    /// a caller asks that process for rather than reading it.
+    pub fn is_elsewhere(&self) -> bool {
+        self.elsewhere.is_some()
+    }
 }
 
 impl<T> std::ops::Deref for Part<T> {
@@ -276,6 +282,114 @@ impl Public {
             vm: Part::elsewhere(None, pid, "map"),
             table,
         })
+    }
+}
+
+/// What a process of the page gives another of its descriptor table, its
+/// threads or one descriptor's info ([`super::change::Change`]'s asks):
+/// made here, from this process's own.
+impl Kernel {
+    /// Its table's size and each open descriptor and its type.
+    pub(crate) fn darwin_fd_list_answer(&mut self) -> Vec<u8> {
+        let mut p = super::ipc::wire::Put::default();
+        p.u64(self.fds.nfiles() as u64);
+        let entries = self.fds.entries();
+        p.len(entries.len());
+        for (fd, f, _) in entries {
+            p.i32(fd);
+            p.u32(fdtype(&f));
+        }
+        p.0
+    }
+
+    /// Its threads in the order they were made: each one's thread id and
+    /// TSD base.
+    pub(crate) fn darwin_thread_list_answer(&mut self) -> Vec<u8> {
+        let threads = std::sync::Arc::clone(&self.thread_signals);
+        let list: Vec<(u64, u64)> = threads.tids_in_order().into_iter().filter_map(|t| threads.get(t)).map(|t| (t.darwin_id(), t.tsd())).collect();
+        let mut p = super::ipc::wire::Put::default();
+        p.len(list.len());
+        for (id, tsd) in list {
+            p.u64(id);
+            p.u64(tsd);
+        }
+        p.0
+    }
+
+    /// Descriptor `fd`'s info of flavor `fl` (`proc_pidfdinfo`'s, after its
+    /// caller's checks), made with the caller's ids `caller`: its errno
+    /// (0 for none), what is not implemented (the caller's to say), and
+    /// the info.
+    pub(crate) fn darwin_fd_info_answer(&mut self, fl: u32, fd: i32, caller: (u32, u32)) -> Vec<u8> {
+        let mut reports = Vec::new();
+        let got = (|| {
+            let (kind, _) = fd_flavor(fl).ok_or(e::EINVAL)?;
+            let fds = std::sync::Arc::clone(&self.fds);
+            let Ok(file) = fds.get(fd) else { return Err(e::EBADF) };
+            if fdtype(&file) != kind.dtype() {
+                return Err(e::EBADF);
+            }
+            self.darwin_file_info(kind, &file, Some((&fds, fd)), caller, &mut reports)
+        })();
+        let mut p = super::ipc::wire::Put::default();
+        p.i32(got.as_ref().err().copied().unwrap_or(0));
+        p.len(reports.len());
+        for r in &reports {
+            p.bytes(r.as_bytes());
+        }
+        p.bytes(got.as_deref().unwrap_or(&[]));
+        p.0
+    }
+}
+
+/// [`Kernel::darwin_fd_list_answer`]'s answer, from process `pid`.
+fn fd_list_of_answer(pid: i32, b: &[u8]) -> (u64, Vec<(i32, u32)>) {
+    let g = &mut super::ipc::wire::Get::new(b);
+    let got = (|| {
+        let nfiles = g.u64()?;
+        let mut v = Vec::new();
+        for _ in 0..g.len()? {
+            v.push((g.i32()?, g.u32()?));
+        }
+        Ok::<_, super::ipc::wire::Bad>((nfiles, v))
+    })();
+    match got {
+        Ok(v) if g.done() => v,
+        other => panic!("gex: process {pid}'s descriptor table is not one ({:?})", other.err()),
+    }
+}
+
+/// [`Kernel::darwin_thread_list_answer`]'s answer, from process `pid`.
+fn thread_list_of_answer(pid: i32, b: &[u8]) -> Vec<(u64, u64)> {
+    let g = &mut super::ipc::wire::Get::new(b);
+    let got = (|| {
+        let mut v = Vec::new();
+        for _ in 0..g.len()? {
+            v.push((g.u64()?, g.u64()?));
+        }
+        Ok::<_, super::ipc::wire::Bad>(v)
+    })();
+    match got {
+        Ok(v) if g.done() => v,
+        other => panic!("gex: process {pid}'s threads are not a list ({:?})", other.err()),
+    }
+}
+
+/// [`Kernel::darwin_fd_info_answer`]'s answer, from process `pid`: the
+/// info or its errno, and what is not implemented.
+fn fd_info_of_answer(pid: i32, b: &[u8]) -> (Result<(), i32>, Vec<String>, Vec<u8>) {
+    let g = &mut super::ipc::wire::Get::new(b);
+    let got = (|| {
+        let err = g.i32()?;
+        let mut reports = Vec::new();
+        for _ in 0..g.len()? {
+            reports.push(String::from_utf8_lossy(&g.bytes()?).into_owned());
+        }
+        Ok::<_, super::ipc::wire::Bad>((if err == 0 { Ok(()) } else { Err(err) }, reports, g.bytes()?))
+    })();
+    match got {
+        Ok(v) if g.done() => v,
+        other => panic!("gex: process {pid}'s descriptor info is not one ({:?})", other.err()),
     }
 }
 
@@ -1036,39 +1150,53 @@ impl Kernel {
 
     /// `proc_pidfdinfo(pid, flavor, fd, buffer, buffersize)`.
     fn darwin_proc_pidfdinfo(&mut self, m: &mut GuestMem<'_>, pid: i32, fl: u32, fd: i32, buf: u64, bufsize: u32) -> Result<u64, i32> {
-        let (kind, size) = match fl {
-            1 => (Info::Vnode, 176),
-            2 => (Info::VnodePath, 1200),
-            3 => (Info::Socket, SOCKET_FDINFO_SIZE as u32),
-            4 => (Info::Psem, 1184),
-            5 => (Info::Pshm, 1192),
-            6 => (Info::Pipe, PIPE_FDINFO_SIZE as u32),
-            7..=10 => {
+        let (kind, size) = match fd_flavor(fl) {
+            Some(k) => k,
+            None if (7..=10).contains(&fl) => {
                 self.darwin_unimplemented(format!("proc_pidfdinfo flavor {fl} (a socket, pipe, kqueue or channel)"));
                 return Err(e::EINVAL);
             }
-            _ => return Err(e::EINVAL),
+            None => return Err(e::EINVAL),
         };
         if bufsize < size {
             return Err(e::ENOMEM);
         }
         let Some(target) = self.darwin_proc_find(pid) else { return Err(e::ESRCH) };
         self.darwin_proc_info_policy(Some(&target), call::PIDFDINFO, true)?;
+        // In the page another process's table is in its own memory: it
+        // makes the info, with this caller's ids, and says nothing of it.
+        if target.fds.is_elsewhere() {
+            let c = super::change::Change::FdInfo { flavor: fl, fd, uid: self.creds.uid(), gid: self.creds.gid() };
+            let b = match self.darwin_change_remote(pid, c) {
+                Some(Ok(b)) => b,
+                Some(Err(err)) => return Err(err.0),
+                None => return Err(e::ESRCH),
+            };
+            let (r, reports, out) = fd_info_of_answer(pid, &b);
+            for rep in reports {
+                self.darwin_unimplemented(rep);
+            }
+            let out = r.map(|()| out)?;
+            debug_assert_eq!(out.len(), size as usize);
+            m.write(buf, &out).map_err(|_| 14)?;
+            return Ok(u64::from(size));
+        }
         let fds = match target.fds.as_ref() {
             Some(fds) => fds,
             // kernproc's table holds no file.
-            None if pid == 0 => return Err(e::EBADF),
-            None => {
-                self.darwin_unimplemented("proc_pidfdinfo of a process in another memory".into());
-                return Err(e::EINVAL);
-            }
+            None => return Err(e::EBADF),
         };
         let Ok(file) = fds.get(fd) else { return Err(e::EBADF) };
         // fp_get_ftype: a descriptor of another type is EBADF.
         if fdtype(&file) != kind.dtype() {
             return Err(e::EBADF);
         }
-        let out = self.darwin_file_info(kind, &file, Some((fds, fd)))?;
+        let mut reports = Vec::new();
+        let out = self.darwin_file_info(kind, &file, Some((fds, fd)), (self.creds.uid(), self.creds.gid()), &mut reports);
+        for r in reports {
+            self.darwin_unimplemented(r);
+        }
+        let out = out?;
         debug_assert_eq!(out.len(), size as usize);
         m.write(buf, &out).map_err(|_| 14)?;
         Ok(u64::from(size))
@@ -1112,7 +1240,12 @@ impl Kernel {
                 return Err(e::EINVAL);
             }
         };
-        let out = self.darwin_file_info(kind, &file, None)?;
+        let mut reports = Vec::new();
+        let out = self.darwin_file_info(kind, &file, None, (self.creds.uid(), self.creds.gid()), &mut reports);
+        for r in reports {
+            self.darwin_unimplemented(r);
+        }
+        let out = out?;
         debug_assert_eq!(out.len(), size as usize);
         m.write(buf, &out).map_err(|_| 14)?;
         Ok(u64::from(size))
@@ -1122,7 +1255,12 @@ impl Kernel {
     /// `pid_vnodeinfopath`, `pid_pseminfo`, `pid_pshminfo` or
     /// `pid_pipeinfo`. `desc` is
     /// the process's descriptor of it, when there is a process.
-    fn darwin_file_info(&mut self, kind: Info, file: &Arc<crate::file::OpenFile>, desc: Option<(&crate::file::FdTable, i32)>) -> Result<Vec<u8>, i32> {
+    ///
+    /// `caller` is the calling process's uid and gid (`kauth_getuid` and
+    /// `kauth_getgid`, a pipe's and a host stream's owner); what is not
+    /// implemented goes to `reports`, the caller's to say (in the page the
+    /// file may be another process's, which makes the info for it).
+    fn darwin_file_info(&mut self, kind: Info, file: &Arc<crate::file::OpenFile>, desc: Option<(&crate::file::FdTable, i32)>, caller: (u32, u32), reports: &mut Vec<String>) -> Result<Vec<u8>, i32> {
         const MAXPATHLEN: usize = 1024;
         let mut out = Vec::with_capacity(1200);
         match kind {
@@ -1135,7 +1273,7 @@ impl Kernel {
                 // pid_pipeinfo of a pipe gex keeps: proc_fileinfo, then
                 // fill_pipeinfo.
                 if kind == Info::Pipe {
-                    if let Some(info) = self.darwin_pipe_info(file)? {
+                    if let Some(info) = self.darwin_pipe_info(file, caller)? {
                         out.extend_from_slice(&fileinfo(desc, file, dtype::PIPE));
                         out.extend_from_slice(&info);
                         return Ok(out);
@@ -1146,19 +1284,19 @@ impl Kernel {
                 match file.handle.as_std_stream().and_then(|s| s.xnu_fdinfo(flavor, &mut b)) {
                     Some(Ok(n)) if n == size => {}
                     Some(Ok(n)) => {
-                        self.darwin_unimplemented(format!("proc_pidfdinfo flavor {flavor} of {}: the host's XNU gave {n} bytes for {size}", file.path));
+                        reports.push(format!("proc_pidfdinfo flavor {flavor} of {}: the host's XNU gave {n} bytes for {size}", file.path));
                         return Err(e::EINVAL);
                     }
                     Some(Err(err)) => return Err(super::errno::to_darwin(err.0)),
                     None => {
-                        self.darwin_unimplemented(format!("proc_pidfdinfo flavor {flavor} of {} (a socket's or pipe's state: only the host's own streams on an XNU host are given)", file.path));
+                        reports.push(format!("proc_pidfdinfo flavor {flavor} of {} (a socket's or pipe's state: only the host's own streams on an XNU host are given)", file.path));
                         return Err(e::EINVAL);
                     }
                 }
                 b[..24].copy_from_slice(&fileinfo(desc, file, ty));
                 if kind == Info::Pipe {
-                    b[24 + 16..24 + 20].copy_from_slice(&self.creds.uid().to_le_bytes());
-                    b[24 + 20..24 + 24].copy_from_slice(&self.creds.gid().to_le_bytes());
+                    b[24 + 16..24 + 20].copy_from_slice(&caller.0.to_le_bytes());
+                    b[24 + 20..24 + 24].copy_from_slice(&caller.1.to_le_bytes());
                 }
                 out.extend_from_slice(&b);
             }
@@ -1189,7 +1327,7 @@ impl Kernel {
                 // vn_stat's: the vnode's owner, group, mode and flags (the
                 // caller's for the host's standard streams, no file here).
                 let o = if file.handle.is_host_stdio() {
-                    super::vattr::Owned { uid: self.creds.uid(), gid: self.creds.gid(), mode: md.mode & 0o7777, flags: 0 }
+                    super::vattr::Owned { uid: caller.0, gid: caller.1, mode: md.mode & 0o7777, flags: 0 }
                 } else {
                     let Ok(o) = super::vattr::get_on(&self.vfs, mnt, &path, &md, Some(file.handle.as_ref())) else { return Err(e::EIO) };
                     o
@@ -1243,16 +1381,25 @@ impl Kernel {
             // proc_pidfdlist: each open descriptor and its type, as many
             // as fit; for no buffer, room for the table and twenty more.
             LISTFDS => {
-                let Some(fds) = target.fds.as_ref() else { return Ok(0) };
-                let nfiles = fds.nfiles() as u64;
+                // (another process's of the page: its table's, as it gives it)
+                let (nfiles, entries) = if target.fds.is_elsewhere() {
+                    match self.darwin_change_remote(pid, super::change::Change::FdList) {
+                        Some(Ok(b)) => fd_list_of_answer(pid, &b),
+                        Some(Err(err)) => return Err(err.0),
+                        None => return Err(e::ESRCH),
+                    }
+                } else {
+                    let Some(fds) = target.fds.as_ref() else { return Ok(0) };
+                    (fds.nfiles() as u64, fds.entries().into_iter().map(|(fd, f, _)| (fd, fdtype(&f))).collect())
+                };
                 if buf == 0 {
                     return Ok((nfiles + 20) * 8);
                 }
                 let numfds = nfiles.min(u64::from(bufsize) / 8) as usize;
                 let mut b = Vec::new();
-                for (fd, f, _) in fds.entries().into_iter().take(numfds) {
+                for (fd, ty) in entries.into_iter().take(numfds) {
                     b.extend_from_slice(&fd.to_le_bytes());
-                    b.extend_from_slice(&fdtype(&f).to_le_bytes());
+                    b.extend_from_slice(&ty.to_le_bytes());
                 }
                 m.write(buf, &b).map_err(fault)?;
                 Ok(b.len() as u64)
@@ -1261,12 +1408,21 @@ impl Kernel {
             // thread id, or its TSD base (`cthread_self`), in the order
             // they were made, as many as fit of the threads and ten more.
             LISTTHREADIDS | LISTTHREADS => {
-                let Some(threads) = target.threads.as_ref() else { return Ok(0) };
-                let list: Vec<_> = threads.tids_in_order().into_iter().filter_map(|t| threads.get(t)).collect();
+                // (another process's of the page: its threads, as it gives them)
+                let list: Vec<(u64, u64)> = if target.threads.is_elsewhere() {
+                    match self.darwin_change_remote(pid, super::change::Change::ThreadList) {
+                        Some(Ok(b)) => thread_list_of_answer(pid, &b),
+                        Some(Err(err)) => return Err(err.0),
+                        None => return Err(e::ESRCH),
+                    }
+                } else {
+                    let Some(threads) = target.threads.as_ref() else { return Ok(0) };
+                    threads.tids_in_order().into_iter().filter_map(|t| threads.get(t)).map(|t| (t.darwin_id(), t.tsd())).collect()
+                };
                 let numthreads = (list.len() + 10).min(bufsize as usize / 8);
                 let mut b = Vec::new();
-                for t in list.iter().take(numthreads) {
-                    let v = if fl == LISTTHREADIDS { t.darwin_id() } else { t.tsd() };
+                for &(id, tsd) in list.iter().take(numthreads) {
+                    let v = if fl == LISTTHREADIDS { id } else { tsd };
                     b.extend_from_slice(&v.to_le_bytes());
                 }
                 m.write(buf, &b).map_err(fault)?;
@@ -1593,6 +1749,20 @@ pub(crate) fn fdtype(f: &Arc<crate::file::OpenFile>) -> u32 {
     } else {
         dtype::VNODE
     }
+}
+
+/// `proc_pidfdinfo`'s flavor `fl`: what it gives and its size; none for
+/// one this kernel does not give.
+fn fd_flavor(fl: u32) -> Option<(Info, u32)> {
+    Some(match fl {
+        1 => (Info::Vnode, 176),
+        2 => (Info::VnodePath, 1200),
+        3 => (Info::Socket, SOCKET_FDINFO_SIZE as u32),
+        4 => (Info::Psem, 1184),
+        5 => (Info::Pshm, 1192),
+        6 => (Info::Pipe, PIPE_FDINFO_SIZE as u32),
+        _ => return None,
+    })
 }
 
 /// What `proc_pidfdinfo` and `proc_pidfileportinfo` describe of a file.

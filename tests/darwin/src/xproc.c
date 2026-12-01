@@ -10,8 +10,8 @@
 //   xproc open NAME   opens both: "xproc open shm=E sem=E", each E the
 //                     errno (0 when it opened).
 //   xproc hold FILE   writes its pid to FILE, then waits (at most 20 s)
-//                     for FILE.done to exist: "xproc held nice N", N its
-//                     nice value then.
+//                     for FILE.done to exist, FILE open meanwhile: "xproc
+//                     held nice N", N its nice value then.
 //   xproc nice FILE   sets the nice value of the pid in FILE, once there
 //                     (at most 20 s), to 7 and reads it back: "xproc nice E
 //                     N", E setpriority's errno, N getpriority's answer;
@@ -26,6 +26,14 @@
 //                     its pid to FILE, then waits (at most 20 s) for
 //                     FILE.done: "xproc led E L", E setpgid's errno, L 1 when
 //                     its group is then its pid (getpgid(0)).
+//   xproc fds FILE    proc_info of the pid in FILE, once there (at most
+//                     20 s): its descriptors (PROC_PIDLISTFDS), each vnode
+//                     one's path (PROC_PIDFDVNODEPATHINFO), and its threads'
+//                     ids (PROC_PIDLISTTHREADIDS): "xproc fds E S V T", E
+//                     the list's errno, S 1 when it lists at least its
+//                     standard three, V 1 when it has a vnode descriptor
+//                     (FILE's) and each one's path came back as a path, T
+//                     its threads; then makes FILE.done.
 //   xproc pgid FILE   the group of the pid in FILE, once there (at most 20 s),
 //                     as the system's table has it, and setpgid of it, which
 //                     is not this process's descendant: "xproc pgid L E", L 1
@@ -60,6 +68,12 @@
 #define O_EXCL 0x800
 
 #define PROC_INFO_CALL_PIDINFO 2
+#define PROC_INFO_CALL_PIDFDINFO 3
+#define PROC_PIDLISTFDS 1
+#define PROC_PIDLISTTHREADIDS 28
+#define PROC_PIDFDVNODEPATHINFO 2
+#define PROC_FDVNODEPATHINFO_SIZE 1200
+#define PROX_FDTYPE_VNODE 1
 #define PROC_PIDTBSDINFO 3
 #define PROC_BSDINFO_SIZE 136
 
@@ -224,7 +238,8 @@ void main_entry(long argc, char **argv) {
             num(bsd(SYS_getpid, 0, 0, 0, 0, 0, 0).x0);
             bsd(SYS_write, f.x0, (long)line, at, 0, 0, 0);
             at = 0;
-            bsd(SYS_close, f.x0, 0, 0, 0, 0, 0);
+            // (FILE stays open while it waits: a vnode another process's
+            // proc_info finds among its descriptors.)
             const char *done = done_of(argv[2]);
             status = 2;
             for (int i = 0; i < 200; i++) {
@@ -315,6 +330,36 @@ void main_entry(long argc, char **argv) {
                 say();
             }
         }
+    } else if (argc == 3 && same(argv[1], "fds")) {
+        long pid = pid_in(argv[2]);
+        if (pid <= 0) {
+            status = 1;
+        } else {
+            static int fds[2 * 64];
+            struct ret l = bsd(SYS_proc_info, PROC_INFO_CALL_PIDINFO, pid, PROC_PIDLISTFDS, 0, (long)fds, sizeof fds);
+            long n = l.carry ? 0 : l.x0 / 8, paths = 0;
+            for (long i = 0; i < n && paths >= 0; i++) {
+                if (fds[2 * i + 1] != PROX_FDTYPE_VNODE) continue;
+                static unsigned char vi[PROC_FDVNODEPATHINFO_SIZE];
+                struct ret v = bsd(SYS_proc_info, PROC_INFO_CALL_PIDFDINFO, pid, PROC_PIDFDVNODEPATHINFO, fds[2 * i], (long)vi, sizeof vi);
+                // vip_path: after the proc_fileinfo (24) and the
+                // vnode_info (152).
+                paths = !v.carry && v.x0 == sizeof vi && vi[24 + 152] == '/' ? paths + 1 : -1;
+            }
+            static unsigned long long ids[16];
+            struct ret t = bsd(SYS_proc_info, PROC_INFO_CALL_PIDINFO, pid, PROC_PIDLISTTHREADIDS, 0, (long)ids, sizeof ids);
+            put("xproc fds ");
+            num(err(l));
+            put(" ");
+            num(n >= 3);
+            put(" ");
+            num(paths >= 1);
+            put(" ");
+            num(t.carry ? -1 : t.x0 / 8);
+            say();
+        }
+        struct ret d = bsd(SYS_open, (long)done_of(argv[2]), O_CREAT | O_WRONLY, 0644, 0, 0, 0);
+        if (d.carry) status = 3;
     } else if (argc == 3 && same(argv[1], "pgid")) {
         long pid = pid_in(argv[2]);
         if (pid <= 0) {

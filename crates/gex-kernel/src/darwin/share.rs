@@ -162,7 +162,8 @@ pub mod op {
     /// bytes); a done's the pid, the ticket, its errno and what it
     /// answers (bytes, none for a change that answers nothing); a state's
     /// the pid and the ticket, its answer 0 pending, 1, the errno and the
-    /// answer done, 2 gone (the process ended first).
+    /// answer done (the room it needs, when the room given is less), 2
+    /// gone (the process ended first).
     pub const CHANGE_POST: u32 = 57;
     pub const CHANGE_TAKE: u32 = 58;
     pub const CHANGE_DONE: u32 = 59;
@@ -706,7 +707,7 @@ pub(crate) fn change_done(pid: i32, ticket: u64, e: i32, answer: &[u8]) {
 }
 
 /// The longest answer a change gives.
-pub(crate) const CHANGE_ANSWER_MAX: usize = 512;
+pub(crate) const CHANGE_ANSWER_MAX: usize = 1 << 20;
 
 /// Wait for change `ticket` for process `pid` to be made: its errno and
 /// answer, none when the process ended first.
@@ -716,9 +717,15 @@ pub(crate) fn change_wait(pid: i32, ticket: u64) -> Option<(i32, Vec<u8>)> {
     req.extend_from_slice(&ticket.to_le_bytes());
     let mut got = None;
     let since = super::time::Instant::now();
+    let mut o = vec![0u8; 5 + 512];
     (r.park)(super::ipc::wire::table_queue(), &mut || {
-        let mut o = [0u8; 5 + CHANGE_ANSWER_MAX];
-        let n = (r.call)(op::CHANGE_STATE, &req, &mut o);
+        let mut n = (r.call)(op::CHANGE_STATE, &req, &mut o);
+        // An answer longer than the room: the room it needs, the answer
+        // kept for the call again.
+        if n > o.len() as i64 {
+            o = vec![0u8; n as usize];
+            n = (r.call)(op::CHANGE_STATE, &req, &mut o);
+        }
         match (n, o[0]) {
             (1.., 0) => {
                 if since.elapsed() > std::time::Duration::from_secs(120) {
@@ -914,6 +921,9 @@ pub enum Counter {
     DevIno = 5,
     /// The kernel's SMR generation ([`super::super::commpage::tick`]).
     Quiesce = 6,
+    /// `voucher_activity_id`: a call takes up to
+    /// `MACH_ACTIVITY_ID_COUNT_MAX` ids at once ([`next_n`]).
+    ActivityId = 7,
 }
 
 impl Counter {
@@ -926,13 +936,16 @@ impl Counter {
             4 => Counter::IoClient,
             5 => Counter::DevIno,
             6 => Counter::Quiesce,
+            7 => Counter::ActivityId,
             _ => return None,
         })
     }
 
-    /// This kernel's own counter's next.
-    fn local(self) -> u64 {
+    /// This kernel's own counter's next `n` (more than one only of the
+    /// activity ids'), the first of them.
+    fn local(self, n: u32) -> u64 {
         match self {
+            Counter::ActivityId => super::mach::local_activity_ids(n),
             Counter::Uniqueid => super::local_next_uniqueid(),
             Counter::TaskUniqueid => super::local_next_task_uniqueid(),
             Counter::ThreadId => super::local_next_thread_id(),
@@ -1116,6 +1129,17 @@ pub(crate) fn next(c: Counter) -> Option<u64> {
     Some(next_through(r, c))
 }
 
+/// The system's counter `c`'s next `n`, the first of them: the global
+/// kernel's, where it holds the system's state; none elsewhere.
+pub(crate) fn next_n(c: Counter, n: u32) -> Option<u64> {
+    let r = remote()?;
+    let mut req = vec![c as u8];
+    req.extend_from_slice(&n.to_le_bytes());
+    let mut o = [0u8; 8];
+    call(r, op::NEXT, &req, &mut o);
+    Some(u64::from_le_bytes(o))
+}
+
 fn next_through(r: Remote, c: Counter) -> u64 {
     let mut o = [0u8; 8];
     call(r, op::NEXT, &[c as u8], &mut o);
@@ -1131,7 +1155,16 @@ pub fn serve(op: u32, req: &[u8], out: &mut [u8]) -> i64 {
     match op {
         op::NEXT => {
             let (Some(c), 8..) = (req.first().and_then(|&n| Counter::of(n)), out.len()) else { return -EINVAL };
-            out[..8].copy_from_slice(&c.local().to_le_bytes());
+            let n = match req.len() {
+                1 => 1,
+                5 => u32::from_le_bytes(req[1..5].try_into().unwrap()),
+                _ => return -EINVAL,
+            };
+            // Several at once only of the activity ids.
+            if n == 0 || (n != 1 && c != Counter::ActivityId) {
+                return -EINVAL;
+            }
+            out[..8].copy_from_slice(&c.local(n).to_le_bytes());
             8
         }
         op::ORIGIN => {
@@ -1424,8 +1457,9 @@ pub fn serve(op: u32, req: &[u8], out: &mut [u8]) -> i64 {
             let Some(x) = c.get_mut(&pid) else { return -EINVAL };
             if let Some((e, answer)) = x.done.get(&t) {
                 let n = 5 + answer.len();
+                // Too little room: the room it needs, the answer kept.
                 if out.len() < n {
-                    return -EINVAL;
+                    return n as i64;
                 }
                 out[0] = 1;
                 out[1..5].copy_from_slice(&e.to_le_bytes());
@@ -1511,6 +1545,20 @@ mod tests {
         let a = next_through(r, Counter::Pidversion) as u32 as i32;
         let b = next_through(r, Counter::Pidversion) as u32 as i32;
         assert!(b > a);
+        // Activity ids: a call's count of them at once, the next call's
+        // after them.
+        let n = |count: u32| {
+            let mut req = vec![Counter::ActivityId as u8];
+            req.extend_from_slice(&count.to_le_bytes());
+            let mut o = [0u8; 8];
+            assert_eq!(serve(op::NEXT, &req, &mut o), 8);
+            u64::from_le_bytes(o)
+        };
+        let a = n(16);
+        assert!(n(1) >= a + 16);
+        let mut o = [0u8; 8];
+        assert_eq!(serve(op::NEXT, &[Counter::ThreadId as u8, 2, 0, 0, 0], &mut o), -22, "several only of the activity ids");
+        assert_eq!(serve(op::NEXT, &[Counter::ActivityId as u8, 0, 0, 0, 0], &mut o), -22);
     }
 
     #[test]
@@ -1647,7 +1695,7 @@ mod tests {
         let mut req = pid.to_le_bytes().to_vec();
         req.extend_from_slice(&t3.to_le_bytes());
         let mut small = [0u8; 5];
-        assert_eq!(serve(op::CHANGE_STATE, &req, &mut small), -22, "an answer that does not fit stays");
+        assert_eq!(serve(op::CHANGE_STATE, &req, &mut small), 8, "the room an answer that does not fit needs, the answer kept");
         let mut o = [0u8; 16];
         assert_eq!(serve(op::CHANGE_STATE, &req, &mut o), 8);
         assert_eq!(o[..8], [1, 0, 0, 0, 0, 9, 8, 7]);

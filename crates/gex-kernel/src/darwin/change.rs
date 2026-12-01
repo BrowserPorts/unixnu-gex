@@ -37,6 +37,14 @@ pub enum Change {
     /// task's usage now (a [`super::rusage::Record`]'s bytes), its pages
     /// looked at.
     Usage,
+    /// Its descriptor table (`proc_pidfdlist`'s): its size and each open
+    /// descriptor and its type.
+    FdList,
+    /// Descriptor `fd`'s info of `proc_pidfdinfo` flavor `flavor`, made
+    /// with the caller's ids.
+    FdInfo { flavor: u32, fd: i32, uid: u32, gid: u32 },
+    /// Its threads (`proc_pidlistthreads`'): each one's id and TSD base.
+    ThreadList,
 }
 
 impl Change {
@@ -67,6 +75,15 @@ impl Change {
             Change::PidSuspend => p.u8(6),
             Change::PidResume => p.u8(7),
             Change::Usage => p.u8(8),
+            Change::FdList => p.u8(9),
+            Change::FdInfo { flavor, fd, uid, gid } => {
+                p.u8(10);
+                p.u32(flavor);
+                p.i32(fd);
+                p.u32(uid);
+                p.u32(gid);
+            }
+            Change::ThreadList => p.u8(11),
         }
     }
 
@@ -81,6 +98,9 @@ impl Change {
             6 => Change::PidSuspend,
             7 => Change::PidResume,
             8 => Change::Usage,
+            9 => Change::FdList,
+            10 => Change::FdInfo { flavor: g.u32()?, fd: g.i32()?, uid: g.u32()?, gid: g.u32()? },
+            11 => Change::ThreadList,
             _ => return Err(g.bad("a change")),
         })
     }
@@ -201,7 +221,7 @@ impl Kernel {
                 // Held threads wait on the host's readiness wake.
                 self.fd_activity = true;
             }
-            Change::Usage => panic!("gex: a process's usage is read, not changed (darwin_changes_apply makes it)"),
+            Change::Usage | Change::FdList | Change::FdInfo { .. } | Change::ThreadList => panic!("gex: what a process gives is read, not changed (darwin_changes_apply makes it)"),
         }
         Ok(())
     }
@@ -225,6 +245,9 @@ impl Kernel {
             };
             let (e, answer) = match c {
                 Change::Usage => (0, self.darwin_rusage_own(m).wire()),
+                Change::FdList => (0, self.darwin_fd_list_answer()),
+                Change::FdInfo { flavor, fd, uid, gid } => (0, self.darwin_fd_info_answer(flavor, fd, (uid, gid))),
+                Change::ThreadList => (0, self.darwin_thread_list_answer()),
                 c => (self.darwin_change_here(pid, c).err().map_or(0, |e| e.0 as i32), Vec::new()),
             };
             results.push((ticket, e, answer));
@@ -247,10 +270,10 @@ mod tests {
 
     #[test]
     fn a_change_is_the_same_change_after_its_bytes() {
-        for c in [Change::Nice(-3), Change::DarwinBg { external: true, on: false }, Change::GpuDenied(true), Change::Role(4), Change::GameMode(true), Change::Terminated, Change::PidSuspend, Change::PidResume, Change::Usage] {
+        for c in [Change::Nice(-3), Change::DarwinBg { external: true, on: false }, Change::GpuDenied(true), Change::Role(4), Change::GameMode(true), Change::Terminated, Change::PidSuspend, Change::PidResume, Change::Usage, Change::FdList, Change::FdInfo { flavor: 2, fd: 7, uid: 501, gid: 20 }, Change::ThreadList] {
             assert_eq!(Change::of_bytes(&c.bytes()), Ok(c));
         }
-        assert!(Change::of_bytes(&[9]).is_err());
+        assert!(Change::of_bytes(&[12]).is_err());
         assert!(Change::of_bytes(&[8, 0]).is_err());
         assert!(Change::of_bytes(&[0, 1]).is_err());
     }

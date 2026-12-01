@@ -253,8 +253,20 @@ const RETURNS_PORT: [usize; 6] = [26, 27, 28, 29, 50, 91];
 /// `MACH_ACTIVITY_ID_COUNT_MAX`.
 const ACTIVITY_ID_COUNT_MAX: u32 = 16;
 
-/// `voucher_activity_id`: one counter for the system, starting at 1.
+/// `voucher_activity_id`: one counter for the system, starting at 1 (in
+/// the page, the global kernel's: [`activity_ids`]).
 static ACTIVITY_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// `voucher_activity_id`'s `count` ids from the system's counter, the
+/// first of them.
+fn activity_ids(count: u32) -> u64 {
+    super::share::next_n(super::share::Counter::ActivityId, count).unwrap_or_else(|| local_activity_ids(count))
+}
+
+/// This kernel's own counter's next `count` activity ids, the first.
+pub(crate) fn local_activity_ids(count: u32) -> u64 {
+    ACTIVITY_ID.fetch_add(u64::from(count), std::sync::atomic::Ordering::Relaxed)
+}
 
 /// `offsetof(struct user64_dyld_all_image_infos, notifyMachPorts)`
 /// (`osfmk/kdp/kdp_dyld.h`).
@@ -568,7 +580,7 @@ impl Kernel {
                 if count == 0 || count > ACTIVITY_ID_COUNT_MAX {
                     return Some(kr::INVALID_ARGUMENT);
                 }
-                let id = ACTIVITY_ID.fetch_add(u64::from(count), std::sync::atomic::Ordering::Relaxed);
+                let id = activity_ids(count);
                 // A copyout's failure is its errno.
                 if m.write_u64(a[2], id).is_ok() { kr::SUCCESS } else { derrno::EFAULT }
             }

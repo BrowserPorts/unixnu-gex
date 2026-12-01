@@ -829,6 +829,16 @@ impl Kernel {
         Ok(0)
     }
 
+    /// What other processes of the page changed of the system's mount list
+    /// ([`super::mountlist::follow`]), the mounts they made among it, taken
+    /// up into this process's file system: as each Darwin call's entry
+    /// takes them, and as a process's start takes them before it reads a
+    /// file of the system (its shared region's cache, at load).
+    pub fn darwin_follow_system_mounts(&mut self) {
+        super::mountlist::follow();
+        self.darwin_take_system_mounts();
+    }
+
     /// The system's mounts this process's file system does not hold yet:
     /// those other processes made of volumes and grafts
     /// ([`crate::vfs::Vfs::take_system_mounts`]), then the bindfs mounts

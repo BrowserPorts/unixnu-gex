@@ -745,6 +745,9 @@ pub enum Whole {
     /// The terminals, the ptys' tables and the sessions' terminal state
     /// ([`super::ttyshare`]).
     Ttys = 4,
+    /// The system's default arm64 shared region's contents
+    /// ([`super::shregion`]).
+    Region = 5,
 }
 
 impl Whole {
@@ -755,6 +758,7 @@ impl Whole {
             2 => Some(Whole::Mounts),
             3 => Some(Whole::Disks),
             4 => Some(Whole::Ttys),
+            5 => Some(Whole::Region),
             _ => None,
         }
     }
@@ -766,6 +770,7 @@ impl Whole {
             Whole::Mounts => "the mount list",
             Whole::Disks => "the table of the disks' opens",
             Whole::Ttys => "the system's terminals",
+            Whole::Region => "the system's shared region",
         }
     }
 }
@@ -812,7 +817,8 @@ pub(crate) fn whole_exited(pid: i32) -> bool {
     let c = super::mountlist::system_exited(pid);
     let d = super::dkopen::system_exited(pid);
     let e = super::ttyshare::system_exited(pid);
-    a || b || c || d || e
+    let f = super::shregion::system_exited(pid);
+    a || b || c || d || e || f
 }
 
 /// The loss of what process `pid`'s kernel call changed of `what`, which
@@ -1153,6 +1159,7 @@ pub fn serve(op: u32, req: &[u8], out: &mut [u8]) -> i64 {
                 Whole::Mounts => super::mountlist::system_take(pid, call, room),
                 Whole::Disks => super::dkopen::system_take(pid, call, room),
                 Whole::Ttys => super::ttyshare::system_take(pid, call, room),
+                Whole::Region => super::shregion::system_take(pid, call, room),
             };
             match got {
                 Taking::Held => -11,
@@ -1176,6 +1183,7 @@ pub fn serve(op: u32, req: &[u8], out: &mut [u8]) -> i64 {
                 Whole::Mounts => super::mountlist::system_put(pid, &req[5..]),
                 Whole::Disks => super::dkopen::system_put(pid, &req[5..]),
                 Whole::Ttys => super::ttyshare::system_put(pid, &req[5..]),
+                Whole::Region => super::shregion::system_put(pid, &req[5..]),
             };
             match r {
                 Ok(()) => 0,

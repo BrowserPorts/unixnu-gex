@@ -11817,8 +11817,7 @@ impl Kernel {
         if self.darwin {
             // In the page, what other processes changed of the system's
             // mount list first, the mounts they made among it.
-            crate::darwin::mountlist::follow();
-            self.darwin_take_system_mounts();
+            self.darwin_follow_system_mounts();
             // The wakers of its threads the system's terminals carry.
             crate::darwin::ttyshare::set_local(self.pid, &self.dtask.lock_wakes, &self.darwin_timer_bell());
         }

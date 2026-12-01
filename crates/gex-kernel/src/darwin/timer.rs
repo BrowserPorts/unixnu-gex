@@ -152,6 +152,13 @@ impl Drop for Timers {
 }
 
 impl Timers {
+    /// Whether every call armed is the real interval timer's (an exec's
+    /// switch arms it as the exec inherits it; the image's own process
+    /// arms it again where it runs).
+    pub fn real_timer_only(&self) -> bool {
+        self.unrun.as_ref().is_none_or(|a| matches!(a, Action::RealTimer)) && self.armed.values().all(|a| matches!(a, Action::RealTimer))
+    }
+
     /// Arm `action` for `at`; the key it can be cancelled by.
     pub fn arm(&mut self, at: Instant, action: Action) -> (Instant, u64) {
         self.next += 1;

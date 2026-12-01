@@ -551,7 +551,9 @@ pub fn put_exec(k: &crate::syscalls::Kernel, img: &super::execve::Image, p: &mut
     // the thread's but what a new thread has and what the timers' arming
     // makes again.
     let t = &k.dtask;
-    let mut lost: Vec<&'static str> = put_task(t, p).into_iter().filter(|f| !matches!(*f, "rusage" | "threads" | "realtimer" | "vtimers")).collect();
+    // (the real timer's armed call, which the timers' arming makes again)
+    let timers_again = t.timers.real_timer_only();
+    let mut lost: Vec<&'static str> = put_task(t, p).into_iter().filter(|f| !matches!(*f, "rusage" | "threads" | "realtimer" | "vtimers") && !(*f == "timers" && timers_again)).collect();
     let tid = if k.sig_tid != 0 { k.sig_tid } else { k.tid };
     let others = t.threads.map.keys().any(|&i| i != tid);
     let me = t.threads.map.get(&tid);

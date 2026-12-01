@@ -162,7 +162,8 @@ pub mod op {
     /// bytes); a done's the pid, the ticket, its errno and what it
     /// answers (bytes, none for a change that answers nothing); a state's
     /// the pid and the ticket, its answer 0 pending, 1, the errno and the
-    /// answer done, 2 gone (the process ended first).
+    /// answer done (the room it needs, when the room given is less), 2
+    /// gone (the process ended first).
     pub const CHANGE_POST: u32 = 57;
     pub const CHANGE_TAKE: u32 = 58;
     pub const CHANGE_DONE: u32 = 59;
@@ -706,7 +707,7 @@ pub(crate) fn change_done(pid: i32, ticket: u64, e: i32, answer: &[u8]) {
 }
 
 /// The longest answer a change gives.
-pub(crate) const CHANGE_ANSWER_MAX: usize = 512;
+pub(crate) const CHANGE_ANSWER_MAX: usize = 1 << 20;
 
 /// Wait for change `ticket` for process `pid` to be made: its errno and
 /// answer, none when the process ended first.
@@ -716,9 +717,15 @@ pub(crate) fn change_wait(pid: i32, ticket: u64) -> Option<(i32, Vec<u8>)> {
     req.extend_from_slice(&ticket.to_le_bytes());
     let mut got = None;
     let since = super::time::Instant::now();
+    let mut o = vec![0u8; 5 + 512];
     (r.park)(super::ipc::wire::table_queue(), &mut || {
-        let mut o = [0u8; 5 + CHANGE_ANSWER_MAX];
-        let n = (r.call)(op::CHANGE_STATE, &req, &mut o);
+        let mut n = (r.call)(op::CHANGE_STATE, &req, &mut o);
+        // An answer longer than the room: the room it needs, the answer
+        // kept for the call again.
+        if n > o.len() as i64 {
+            o = vec![0u8; n as usize];
+            n = (r.call)(op::CHANGE_STATE, &req, &mut o);
+        }
         match (n, o[0]) {
             (1.., 0) => {
                 if since.elapsed() > std::time::Duration::from_secs(120) {
@@ -1450,8 +1457,9 @@ pub fn serve(op: u32, req: &[u8], out: &mut [u8]) -> i64 {
             let Some(x) = c.get_mut(&pid) else { return -EINVAL };
             if let Some((e, answer)) = x.done.get(&t) {
                 let n = 5 + answer.len();
+                // Too little room: the room it needs, the answer kept.
                 if out.len() < n {
-                    return -EINVAL;
+                    return n as i64;
                 }
                 out[0] = 1;
                 out[1..5].copy_from_slice(&e.to_le_bytes());
@@ -1687,7 +1695,7 @@ mod tests {
         let mut req = pid.to_le_bytes().to_vec();
         req.extend_from_slice(&t3.to_le_bytes());
         let mut small = [0u8; 5];
-        assert_eq!(serve(op::CHANGE_STATE, &req, &mut small), -22, "an answer that does not fit stays");
+        assert_eq!(serve(op::CHANGE_STATE, &req, &mut small), 8, "the room an answer that does not fit needs, the answer kept");
         let mut o = [0u8; 16];
         assert_eq!(serve(op::CHANGE_STATE, &req, &mut o), 8);
         assert_eq!(o[..8], [1, 0, 0, 0, 0, 9, 8, 7]);

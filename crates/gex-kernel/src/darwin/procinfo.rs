@@ -211,6 +211,14 @@ impl Public {
         p.u32(table.nfiles);
         p.opt(table.exited.as_ref(), |p, r| r.put(p));
         p.opt(table.exited_ru.as_ref(), |p, r| r.put(p));
+        // Its credential's sandbox, in bytes of their own: a kernel without
+        // the boot's profiles (the global kernel) passes over it.
+        let sb = super::sandboxes::of(&self.sandbox).map(|s| {
+            let mut q = super::ipc::wire::Put::default();
+            s.put(&mut q);
+            q.0
+        });
+        p.opt(sb.as_deref(), |p, b| p.bytes(b));
     }
 
     /// Process `pid`'s record from what [`Public::put_record`] made: its
@@ -251,6 +259,18 @@ impl Public {
             realtimer: std::sync::Mutex::new((super::itimer::Itimerval { interval: g.u64()?, value: g.u64()? }, g.u64()?)),
         };
         let table = Some(Facts { uid: g.u32()?, nice: g.i32()?, job: crate::proc::Job::get(g)?, policy: super::taskpolicy::TaskPolicy::get_wire(g)?, nfiles: g.u32()?, exited: g.opt(super::rusage::Record::get)?, exited_ru: g.opt(super::ru::Ru::get)? });
+        // Its credential's sandbox, where this kernel has the boot's
+        // profiles it names; else it stays that process's.
+        let sandbox = match g.opt(|g| g.bytes())? {
+            None => Part::here(Arc::new(std::sync::Mutex::new(None))),
+            Some(b) => {
+                let sg = &mut super::ipc::wire::Get::new(&b);
+                match super::sandboxes::Sandbox::get(sg) {
+                    Ok(s) if sg.done() => Part::here(Arc::new(std::sync::Mutex::new(Some(Arc::new(s))))),
+                    _ => Part::elsewhere(Default::default(), pid, "Sandbox label"),
+                }
+            }
+        };
         if !g.done() {
             return Err(g.bad("the end of a process's record"));
         }
@@ -275,7 +295,7 @@ impl Public {
             csflags,
             codesign,
             textoff,
-            sandbox: Part::elsewhere(Default::default(), pid, "Sandbox label"),
+            sandbox,
             p_name,
             live: Arc::new(live),
             rusage: Part::elsewhere(super::rusage::Shared::new(0), pid, "usage (proc_pid_rusage's ledgers and counters)"),

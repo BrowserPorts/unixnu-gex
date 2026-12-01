@@ -2430,11 +2430,12 @@ impl ProcTable {
     /// zombie).
     ///
     /// A table that is really somewhere else holds this process's own
-    /// alone: in the page, a listing while another Darwin process of the
-    /// page is there is noted, the others' entries being the global
-    /// kernel's table's.
+    /// alone: in the page the list is the system's table's, the global
+    /// kernel's.
     pub fn listing(&self) -> Vec<(i32, i32, i32, bool)> {
-        self.note_others("the process list (allproc, zombproc)");
+        if self.remote.is_some() {
+            return crate::darwin::share::proc_list();
+        }
         let t = self.lock();
         let mut live: Vec<&Proc> = t.procs.iter().filter(|p| p.zseq == 0).collect();
         live.reverse();

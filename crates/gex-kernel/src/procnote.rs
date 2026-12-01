@@ -228,6 +228,17 @@ pub(crate) fn system_exited(pid: i32) {
     });
 }
 
+/// Whether the global kernel has left notes for this process (asked
+/// without taking them): for its thread-call runner, which a note's ring
+/// wakes. False natively, and for a process with no listener.
+pub fn inbox_waiting() -> bool {
+    let Some(r) = crate::darwin::share::remote() else { return false };
+    if !any() {
+        return false;
+    }
+    (r.call)(crate::darwin::share::op::PNOTE_TAKE, &crate::darwin::held::me().to_le_bytes(), &mut []) > 0
+}
+
 /// In the page, the notes the global kernel left for this process, given
 /// to its listeners: whether there were any.
 pub fn take_inbox() -> bool {

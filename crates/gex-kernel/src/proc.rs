@@ -2712,10 +2712,12 @@ impl ProcTable {
         // exit_with_reason's proc_prepareexit, in the killer's context.
         t.mark_exited(pid);
         drop(t);
-        // (in a table that is really somewhere else, the system's record
-        // too, which its parent's proc_pidinfo reads)
+        // (in a table that is really somewhere else, the system's entry
+        // too: the signals the process takes are posted there, and its
+        // parent's proc_pidinfo and its exit's notes read its reason and
+        // termination bits there)
         if self.remote.is_some() {
-            crate::darwin::share::exit_reason_set(pid, &reason);
+            crate::darwin::share::jetsam_kill(pid, flags, &reason);
         }
         true
     }

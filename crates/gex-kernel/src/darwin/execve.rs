@@ -499,9 +499,22 @@ impl Kernel {
     /// thread's signal state `sig` as the switch left it, the CPU limit's
     /// timer, and the timers the exec inherited (`real`, `vtimers`) armed
     /// here, as the switch armed them.
-    pub fn darwin_exec_resume(&mut self, sig: Option<super::signal::ThreadSig>, real: super::itimer::Itimerval, vtimers: [super::itimer::Itimerval; 2]) {
+    pub fn darwin_exec_resume(&mut self, sig: Option<super::signal::ThreadSig>, real: super::itimer::Itimerval, vtimers: [super::itimer::Itimerval; 2], pending: &[(u32, Option<crate::signal::Source>)], reason: Option<crate::signal::Note>, job_abort: bool) {
         if let Some(s) = sig {
             self.darwin_me().sig = s;
+        }
+        // What the switch posted to the new thread (a failed spawn
+        // attribute's SIGKILL, with its exit reason) and the abort it
+        // marked, still to be taken as the thread returns to the image.
+        let ts = self.signals.thread();
+        if let Some(n) = reason {
+            ts.set_exit_reason_if_none(|| n);
+        }
+        for &(s, src) in pending {
+            ts.raise(s, src);
+        }
+        if job_abort {
+            self.darwin_me().job_abort = true;
         }
         if self.dtask.rlim_cpu != (0, 0) {
             self.darwin_vtimer_set(super::itimer::vt::RLIM);

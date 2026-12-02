@@ -740,6 +740,12 @@ impl ThreadSig {
         self.pending.load(Ordering::Acquire)
     }
 
+    /// Who sent `signal`, pending for this thread (none: the kernel
+    /// raised it), left pending.
+    pub fn source(&self, signal: u32) -> Option<Source> {
+        if signal > 0 && signal <= sig::MAX { self.sources.lock()[signal as usize] } else { None }
+    }
+
     /// Drop the signals in `mask` from this thread's own pending set.
     pub fn discard_mask(&self, mask: u64) {
         self.pending.fetch_and(!mask, Ordering::AcqRel);

@@ -59,6 +59,9 @@ fn pad8(out: &mut Vec<u8>) {
     }
 }
 
+/// Maximum VMA entries in the shared mapping table (`gex.mjs` allocates the same capacity).
+const MAX_TABLE_ENTRIES: usize = 8192;
+
 /// Publish a task's current VMA table into the shared mapping table
 /// (`hosts/metal/src/memory.rs` format) so the GPU Worker can validate and
 /// access guest buffers safely.
@@ -70,7 +73,13 @@ fn publish_task_memory(memory: &TaskMemory) {
         mark_gone();
         return;
     };
-    let count = vmas.len().min(2048);
+    if vmas.len() > MAX_TABLE_ENTRIES {
+        super::warn_line(&format!(
+            "[gex] Darwin: GPU Worker mapping table capped at {MAX_TABLE_ENTRIES} of {} VMAs\n",
+            vmas.len()
+        ));
+    }
+    let count = vmas.len().min(MAX_TABLE_ENTRIES);
     unsafe { super::metal_table_begin(count as u32) };
     for (i, (start, end, prot)) in vmas.into_iter().take(count).enumerate() {
         // Linear wasm memory is identity-mapped at `offset == start` for guest VMAs.

@@ -2057,8 +2057,8 @@ export class Gex {
     const ring = Gex.darwin?.metalRing;
     if (!ring || !isShared(this.#memory?.buffer)) return null;
     const ep = new MetalEndpoint(ring);
-    // 4-word header + 2048 8-word entries (hosts/metal/src/memory.rs layout).
-    const table = new SharedArrayBuffer((4 + 8 * 2048) * 4);
+    // 4-word header + 8192 8-word entries (hosts/metal/src/memory.rs layout).
+    const table = new SharedArrayBuffer((4 + 8 * 8192) * 4);
     this.#metalEndpoint = ep;
     this.#metalTable = table;
     this.#metalWords = new Uint32Array(table);
@@ -2081,9 +2081,10 @@ export class Gex {
         const text = m.payload.subarray(8);
         const e = this.#shim?.exports;
         if (e?.gex_darwin_metal_report && e?.gex_alloc && e?.gex_free) {
-          const p = e.gex_alloc(text.byteLength || 1);
+          const allocLen = text.byteLength || 1;
+          const p = e.gex_alloc(allocLen);
           if (text.byteLength) this.#bytes().set(text, p >>> 0);
-          try { e.gex_darwin_metal_report(conn, p, text.byteLength); } finally { e.gex_free(p); }
+          try { e.gex_darwin_metal_report(conn, p, text.byteLength); } finally { e.gex_free(p, allocLen); }
         }
       } else {
         i++;

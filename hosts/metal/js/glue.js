@@ -60,3 +60,18 @@ export async function read_canvas(device, context, width, height, bytesPerRow) {
   buffer.destroy();
   return out;
 }
+
+/** Underlying SharedArrayBuffer of a WebAssembly.Memory or SharedArrayBuffer. */
+export function buffer_of(source) {
+  return source instanceof SharedArrayBuffer ? source : source.buffer;
+}
+
+/** Exact byteLength as a JS Number (handles memory64 buffers above 4 GiB). */
+export function byte_length(buf) {
+  return buf.byteLength;
+}
+
+/** Uint8Array view into `buf` at 64-bit-safe byte offset `off` (JS Number). */
+export function view_slice(buf, off, len) {
+  return new Uint8Array(buf, off, len);
+}

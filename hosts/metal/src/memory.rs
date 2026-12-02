@@ -125,44 +125,46 @@ pub use web::TaskMemory;
 mod web {
     use std::cell::RefCell;
 
-    use js_sys::{Atomics, Int32Array, Reflect, SharedArrayBuffer, Uint8Array};
-    use wasm_bindgen::{JsCast, JsValue};
+    use js_sys::{Atomics, Int32Array, SharedArrayBuffer, Uint8Array};
+    use wasm_bindgen::prelude::*;
 
     use super::*;
+
+    // `js_sys::Uint8Array::length()` and `subarray()` take and return `u32`,
+    // which wraps and truncates offsets in a `memory64` `WebAssembly.Memory`
+    // grown past 4 GiB (where AArch64 Darwin images live). Use JS `Number`
+    // (`f64`, exact up to 2^53) for `byteLength` and `Uint8Array` views.
+    #[wasm_bindgen(module = "/js/glue.js")]
+    extern "C" {
+        fn buffer_of(source: &JsValue) -> JsValue;
+        fn byte_length(buf: &JsValue) -> f64;
+        fn view_slice(buf: &JsValue, off: f64, len: u32) -> Uint8Array;
+    }
 
     /// A process's memory and mapping table, and the table as last read.
     pub struct TaskMemory {
         /// The `WebAssembly.Memory`, or the `SharedArrayBuffer` itself.
         source: JsValue,
-        bytes: RefCell<Uint8Array>,
+        buffer: RefCell<JsValue>,
         table: Int32Array,
         cache: RefCell<(i32, Vec<Mapping>)>,
-    }
-
-    /// The memory's bytes as they are now: a shared memory that grows gets a
-    /// longer buffer, and the earlier one keeps its length.
-    fn view(source: &JsValue) -> Uint8Array {
-        match source.dyn_ref::<SharedArrayBuffer>() {
-            Some(b) => Uint8Array::new(b),
-            None => Uint8Array::new(&Reflect::get(source, &JsValue::from_str("buffer")).unwrap_or(JsValue::UNDEFINED)),
-        }
     }
 
     impl TaskMemory {
         /// `memory`: a shared `WebAssembly.Memory` or a `SharedArrayBuffer`.
         pub fn new(memory: JsValue, table: &SharedArrayBuffer) -> TaskMemory {
-            let bytes = view(&memory);
-            TaskMemory { source: memory, bytes: RefCell::new(bytes), table: Int32Array::new(table), cache: RefCell::new((-1, Vec::new())) }
+            let buffer = buffer_of(&memory);
+            TaskMemory { source: memory, buffer: RefCell::new(buffer), table: Int32Array::new(table), cache: RefCell::new((-1, Vec::new())) }
         }
 
         /// The memory's length, after taking a grown buffer when `need`
         /// bytes are past the one held.
         fn size(&self, need: u64) -> u64 {
-            let have = u64::from(self.bytes.borrow().length());
+            let have = byte_length(&self.buffer.borrow()) as u64;
             if need > have {
-                *self.bytes.borrow_mut() = view(&self.source);
+                *self.buffer.borrow_mut() = buffer_of(&self.source);
             }
-            u64::from(self.bytes.borrow().length())
+            byte_length(&self.buffer.borrow()) as u64
         }
 
         /// The end of the furthest piece of an access.
@@ -207,11 +209,11 @@ mod web {
         pub fn read(&self, addr: u64, dst: &mut [u8]) -> Result<(), Fault> {
             let m = self.mappings()?;
             let size = self.size(Self::reach(&m.1, addr, dst.len() as u64, READ)?);
-            let bytes = self.bytes.borrow();
+            let buffer = self.buffer.borrow();
             let mut at = 0usize;
             for (off, len) in pieces(&m.1, addr, dst.len() as u64, READ, size)? {
                 let len = len as usize;
-                bytes.subarray(off as u32, (off as usize + len) as u32).copy_to(&mut dst[at..at + len]);
+                view_slice(&buffer, off as f64, len as u32).copy_to(&mut dst[at..at + len]);
                 at += len;
             }
             Ok(())
@@ -220,11 +222,11 @@ mod web {
         pub fn write(&self, addr: u64, src: &[u8]) -> Result<(), Fault> {
             let m = self.mappings()?;
             let size = self.size(Self::reach(&m.1, addr, src.len() as u64, WRITE)?);
-            let bytes = self.bytes.borrow();
+            let buffer = self.buffer.borrow();
             let mut at = 0usize;
             for (off, len) in pieces(&m.1, addr, src.len() as u64, WRITE, size)? {
                 let len = len as usize;
-                bytes.subarray(off as u32, (off as usize + len) as u32).copy_from(&src[at..at + len]);
+                view_slice(&buffer, off as f64, len as u32).copy_from(&src[at..at + len]);
                 at += len;
             }
             Ok(())
@@ -285,5 +287,13 @@ mod tests {
         w[TABLE_HEADER + ENTRY + 3] = 0;
         w[TABLE_HEADER + ENTRY] = 0x1800;
         assert_eq!(parse(&w), None, "overlapping entries");
+    }
+
+    #[test]
+    fn high_memory64_offsets_do_not_wrap() {
+        let base = 0x1_8000_0000u64;
+        let m = [Mapping { start: base, end: base + 0x4000, prot: READ | WRITE, offset: base }];
+        assert_eq!(pieces(&m, base + 0x100, 0x80, WRITE, 16u64 << 30), Ok(vec![(base + 0x100, 0x80)]));
+        assert_eq!(pieces(&m, base + 0x100, 0x80, READ, base + 0x140).unwrap_err().kind, FaultKind::Unmapped);
     }
 }

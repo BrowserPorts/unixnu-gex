@@ -3491,6 +3491,14 @@ fn rootfs() -> &'static std::sync::Arc<gex_kernel::vfs::TmpFs> {
         gex_kernel::vfs::set_owner_alive(|pid| procs().alive(pid));
         let fs = gex_kernel::vfs::TmpFs::new();
         fs.use_store();
+        // The vnode notes of the processes' tree, which they name by
+        // `vnote::PAGE_ROOT`.
+        {
+            use gex_kernel::vfs::FileSystem;
+            if let Ok((Some(k), _)) = fs.watch_key("") {
+                gex_kernel::vnote::set_page_root(k.fs);
+            }
+        }
         // Directories a guest expects before anything is bundled: `open(O_CREAT)`
         // under a missing directory is `ENOENT`, not a directory being made.
         for d in ["/tmp", "/proc", "/dev", "/run", "/var", "/var/tmp"] {

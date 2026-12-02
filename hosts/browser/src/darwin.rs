@@ -1439,7 +1439,7 @@ pub extern "C" fn gex_darwin_thread_calls() -> u32 {
         // page left this task something: a notify it woke for, a note of a
         // process it listens to, a semaphore's wakeup), or the earliest is
         // due.
-        let rang = seen != Some(bell.generation()) || (woken && (gex_kernel::darwin::ipc::wire::own_mail_waiting() || gex_kernel::procnote::inbox_waiting() || gex_kernel::darwin::psem::wakes_waiting()));
+        let rang = seen != Some(bell.generation()) || (woken && (gex_kernel::darwin::ipc::wire::own_mail_waiting() || gex_kernel::procnote::inbox_waiting() || gex_kernel::darwin::psem::wakes_waiting() || gex_kernel::vnote::inbox_waiting()));
         let due = next_call.is_some_and(|t| Instant::now() >= t);
         if rang || due || piped || rewatch {
             seen = Some(bell.generation());

@@ -53,6 +53,7 @@ mod vfork;
 mod usage;
 mod winspace;
 mod darwin;
+mod metal;
 
 use std::sync::{Arc, Mutex};
 
@@ -131,6 +132,15 @@ extern "C" {
     /// One more holder of a stream (a socket another process now holds too):
     /// `net_close` then ends it only at the last. 1 if it exists, else 0.
     fn net_dup(id: i32) -> i32;
+
+    // The page GPU Worker ring (`hosts/metal` + `js/metal-ring.mjs`).
+    fn metal_ring_ready() -> i32;
+    fn metal_ring_id() -> i32;
+    fn metal_ring_send(kind: u32, b: u32, ptr: u32, len: u32) -> i32;
+    fn metal_ring_recv(want_kind: u32, token_lo: u32, token_hi: u32, out_ptr: u32, out_cap: u32) -> i32;
+    fn metal_table_begin(count: u32);
+    fn metal_table_entry(idx: u32, start: u64, end: u64, prot: u32, offset: u64);
+    fn metal_table_end(gone: u32);
 }
 
 /// Whether the page gave the shim a network at all.

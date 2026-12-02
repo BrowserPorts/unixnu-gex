@@ -995,6 +995,13 @@ async function handle(msg) {
   // Module-scope, so a `sharedModule` message (which arrives outside this
   // handler's run/adopt/thread path) can reach this Worker's runtime.
   workerGex = gex;
+  gex.onMetalAttach = (memId, memory, table) => {
+    recyclable = false;
+    port.post({ kind: 'metal-attach', memId, memory, table });
+  };
+  gex.onMetalDetach = (memId) => {
+    port.post({ kind: 'metal-detach', memId });
+  };
   gex.setDoorWord(msg.doorWord);
   if (msg.door) gex.setDoor(msg.door);
   if (msg.cgen?.mode) gex.useCgen(msg.cgen.mode);

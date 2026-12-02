@@ -15,6 +15,8 @@ static BOOT: std::sync::Mutex<Vec<(String, Vec<u8>)>> = std::sync::Mutex::new(Ve
 /// GEX_DARWIN_STRICT's: a Darwin process stops at anything gex reports it
 /// does not do (`gex_darwin_set_strict`).
 static STRICT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// GEX_DARWIN_ALLOW_STAND_IN's: allow `darwin_stand_in` under strict mode.
+static ALLOW_STAND_IN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// One of the boot payload's files (runtime System's `darwin.boot`),
 /// before the Darwin program's exec: `name` and the bytes, in this
@@ -33,6 +35,13 @@ pub extern "C" fn gex_darwin_boot_file(name: u32, name_len: u32, data: u32, data
 #[no_mangle]
 pub extern "C" fn gex_darwin_set_strict(on: u32) {
     STRICT.store(on != 0, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether `darwin_stand_in` is allowed to continue under strict mode
+/// (GEX_DARWIN_ALLOW_STAND_IN=1 natively).
+#[no_mangle]
+pub extern "C" fn gex_darwin_set_allow_stand_in(on: u32) {
+    ALLOW_STAND_IN.store(on != 0, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// The payload's file `name`, if the page gave it.
@@ -92,6 +101,8 @@ fn start(h: &mut Host, path: &str, argv: &[String], envp: &[String]) -> Result<u
     // installs them before any process: the start's own accounting (the
     // exec's QoS credit) reads them.
     install_thread_clock();
+    // Wire the page GPU Worker (WebMetal executor, IOSurface table, display sink) when present.
+    super::metal::install_if_ready();
     // Pid 1 is launchd, the kernel's first process, when the page names it
     // its init: dyld boots the system from pid 1, so no other Darwin
     // program is (the page's programs are pid 1's children when it names
@@ -194,6 +205,7 @@ fn start(h: &mut Host, path: &str, argv: &[String], envp: &[String]) -> Result<u
             k.darwin_dyld_infos_size = img.dyld_infos_size;
             k.darwin_dyld_final = false;
             k.dtask.strict = STRICT.load(std::sync::atomic::Ordering::Relaxed);
+            k.dtask.allow_stand_in = ALLOW_STAND_IN.load(std::sync::atomic::Ordering::Relaxed);
             // Its thread calls, before anything can arm one.
             calls_init(k);
             k.dtask.platform = img.platform;
@@ -990,6 +1002,7 @@ fn spawned_start(h: &mut Host, blob: &[u8]) -> Result<(gex_kernel::darwin::image
     k.darwin_dyld_infos_size = loaded.dyld_infos_size;
     k.darwin_dyld_final = false;
     k.dtask.strict = STRICT.load(std::sync::atomic::Ordering::Relaxed);
+    k.dtask.allow_stand_in = ALLOW_STAND_IN.load(std::sync::atomic::Ordering::Relaxed);
     k.dtask.platform = loaded.platform;
     k.darwin_signals_init();
     k.darwin_nofile_sync();
@@ -1100,6 +1113,7 @@ fn exec_started(h: &mut Host, g: &mut gex_kernel::darwin::ipc::wire::Get<'_>) ->
     k.darwin_dyld_infos_size = loaded.dyld_infos_size;
     k.darwin_dyld_final = false;
     k.dtask.strict = STRICT.load(std::sync::atomic::Ordering::Relaxed);
+    k.dtask.allow_stand_in = ALLOW_STAND_IN.load(std::sync::atomic::Ordering::Relaxed);
     k.dtask.platform = loaded.platform;
     k.darwin_signals_init();
     k.darwin_nofile_sync();
@@ -1111,6 +1125,7 @@ fn exec_started(h: &mut Host, g: &mut gex_kernel::darwin::ipc::wire::Get<'_>) ->
 /// one, before the end is published; nothing for a Linux process.
 pub(crate) fn task_end(k: &mut gex_kernel::syscalls::Kernel) {
     if k.darwin {
+        super::metal::mark_gone();
         k.darwin_task_terminate();
         k.close_all_fds();
         // A corpse's task outlives its process: its kernel, which lives

@@ -100,6 +100,15 @@ impl TaskMemory {
         Ok(())
     }
 
+    /// Snapshot the task's sorted non-overlapping VMAs `(start, end, prot)` while
+    /// the address space is still live, for embedders that mirror the mapping
+    /// table into shared memory (browser GPU Worker).
+    pub fn snapshot_vmas(&self) -> Option<Vec<(u64, u64, u32)>> {
+        let vm = self.live().ok()?;
+        let mm = vm.mm.lock();
+        Some(mm.vmas().iter().map(|v| (v.start, v.end, v.prot)).collect())
+    }
+
     /// Copy `dst.len()` bytes at `addr` into `dst`.
     pub fn read(&self, addr: u64, dst: &mut [u8]) -> Result<(), Fault> {
         let vm = self.live()?;

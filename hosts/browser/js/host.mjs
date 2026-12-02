@@ -30,6 +30,7 @@ import { UsdClock } from './usd-clock.mjs';
 import { HELPER_STACK_COUNT, wasmMemory } from './lazy-fetch.mjs';
 import { logNamed, logOn, logQuiet, logRoutine } from './log.mjs';
 import { XC_STOP, xcBusy, xcGate, xcSleep } from './xcache.mjs';
+import { createRing } from './metal-ring.mjs';
 // The host's clock object, looked up once in this realm: `performance` is a
 // Blink attribute of the global scope, and reading it costs more than `now()`.
 const perf = globalThis.performance;
@@ -779,10 +780,29 @@ export class ProcessHost {
     this.#onFork = onFork;
     this.#onExit = onExit;
     this.#readStdin = readStdin;
+    if (extra?.darwin?.metal && typeof Worker === 'function' && typeof SharedArrayBuffer === 'function') {
+      const { glue, canvas } = extra.darwin.metal;
+      this.#metalRing = createRing();
+      const mw = new Worker(new URL('./metal-worker.mjs', import.meta.url), { type: 'module' });
+      mw.addEventListener?.('message', (e) => {
+        const msg = e.data;
+        if (msg?.started === false && msg.dead) this.#onOutput(2, `[gex] GPU Worker device error: ${msg.dead}\n`, 0);
+        else if (msg?.trapped) this.#onOutput(2, `[gex] GPU Worker trapped: ${msg.trapped}\n`, 0);
+        else if (msg?.failed) this.#onOutput(2, `[gex] GPU Worker failed: ${msg.failed}\n`, 0);
+      });
+      mw.postMessage({ start: { glue, ring: this.#metalRing } });
+      if (canvas) mw.postMessage({ canvas }, [canvas]);
+      this.#metalWorker = mw;
+      extra = { ...extra, darwin: { ...extra.darwin, metal: undefined, metalRing: this.#metalRing } };
+    }
     this.#extra = extra;
     this.#onOther = onMessage;
     this.#onNote = onNote;
   }
+
+  #metalRing = null;
+  #metalWorker = null;
+  #metalMemories = new Map();
 
   /**
    * The shim, compiled once and shared to every Worker. `postMessage` clones a
@@ -1223,6 +1243,10 @@ export class ProcessHost {
     this.#usdClock?.terminate();
     this.#usdClock = null;
     this.#usdPids.clear();
+    this.#metalWorker?.terminate();
+    this.#metalWorker = null;
+    this.#metalRing = null;
+    this.#metalMemories.clear();
     // A later `start` saves again (a Worker cut off inside a save left its count).
     if (this.#saveGate) this.#saveGate.fill(0);
   }
@@ -1726,6 +1750,11 @@ export class ProcessHost {
     }
     if (!left.length) {
       this.#moduleCache.delete(proc);
+      const memIds = this.#metalMemories.get(proc);
+      if (memIds) {
+        this.#metalMemories.delete(proc);
+        for (const id of memIds) this.#metalWorker?.postMessage({ detach: id });
+      }
     }
     const slice = this.#stackOf.get(key);
     if (slice !== undefined) {
@@ -2268,6 +2297,27 @@ export class ProcessHost {
           else if (bytes && bytes.length) w.postMessage({ kind: 'stdin', bytes });
           else w.postMessage({ kind: 'eof' });
         });
+        break;
+      }
+      case 'metal-attach': {
+        if (this.#metalWorker && m.memId !== undefined && m.memory && m.table) {
+          const proc = String(pid).split(':')[0];
+          let set = this.#metalMemories.get(proc);
+          if (!set) {
+            set = new Set();
+            this.#metalMemories.set(proc, set);
+          }
+          set.add(m.memId);
+          this.#metalWorker.postMessage({ attach: m.memId, memory: m.memory, table: m.table });
+        }
+        break;
+      }
+      case 'metal-detach': {
+        if (this.#metalWorker && m.memId !== undefined) {
+          const proc = String(pid).split(':')[0];
+          this.#metalMemories.get(proc)?.delete(m.memId);
+          this.#metalWorker.postMessage({ detach: m.memId });
+        }
         break;
       }
       case 'exit':

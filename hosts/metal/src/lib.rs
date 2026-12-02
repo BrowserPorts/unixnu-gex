@@ -1,4 +1,4 @@
-//! The page's GPU Worker (plan sections 3.3, 3.4 and 6.8): WebMetal's executor
+//! The page's GPU Worker: WebMetal's executor
 //! on the browser's WebGPU, with the one `GPUDevice` of the whole guest
 //! system, reached by the guest's Workers over a ring in shared memory; and
 //! the display, a canvas the GPU Worker draws the framebuffer's frames on.

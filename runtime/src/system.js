@@ -254,8 +254,12 @@ export class System extends EventTarget {
     }
     if (arch !== undefined && !ARCHES[arch]) throw new TypeError(`System: arch is one of ${Object.keys(ARCHES).join(', ')}`);
     if (darwin !== undefined) {
-      if (typeof darwin !== 'object' || darwin === null) throw new TypeError('System: darwin is { boot, strict, disk0, device }');
-      for (const k of Object.keys(darwin)) if (!['boot', 'strict', 'disk0', 'device'].includes(k)) throw new TypeError(`System: darwin has no option ${k}`);
+      if (typeof darwin !== 'object' || darwin === null) throw new TypeError('System: darwin is { boot, strict, allowStandIn, disk0, device, metal }');
+      for (const k of Object.keys(darwin)) if (!['boot', 'strict', 'allowStandIn', 'disk0', 'device', 'metal'].includes(k)) throw new TypeError(`System: darwin has no option ${k}`);
+      if (darwin.metal !== undefined && darwin.metal !== false && darwin.metal !== true) {
+        if (typeof darwin.metal !== 'object' || darwin.metal === null) throw new TypeError('System: darwin.metal is true or { glue, canvas }');
+        for (const k of Object.keys(darwin.metal)) if (!['glue', 'canvas'].includes(k)) throw new TypeError(`System: darwin.metal has no option ${k}`);
+      }
       if (darwin.device !== undefined) {
         if (typeof darwin.device !== 'object' || darwin.device === null) throw new TypeError('System: darwin.device is the web device\'s public files, { name: bytes }');
         for (const name of Object.keys(darwin.device)) {
@@ -302,7 +306,14 @@ export class System extends EventTarget {
       mem64: !!mem64,
       xcache: typeof xcache === 'string' && xcache ? xcache : !!xcache,
       arch: arch === undefined ? undefined : ARCHES[arch],
-      darwin: darwin && { boot: { ...darwin.boot }, strict: !!darwin.strict, disk0: darwin.disk0 && { ...darwin.disk0 }, device: darwin.device && { ...darwin.device } },
+      darwin: darwin && {
+        boot: { ...darwin.boot },
+        strict: !!darwin.strict,
+        allowStandIn: !!darwin.allowStandIn,
+        disk0: darwin.disk0 && { ...darwin.disk0 },
+        device: darwin.device && { ...darwin.device },
+        metal: darwin.metal ? (darwin.metal === true ? {} : { ...darwin.metal }) : null,
+      },
       debug: { ...debug },
     };
     // The page's mounts and host calls: over shared memory, or in the
@@ -625,7 +636,14 @@ export class System extends EventTarget {
     for (const [name, src] of Object.entries(d.boot)) await put(name, src, `darwin.boot.${name}`);
     // The web device's, beside them under device/ (darwin.rs `start`).
     for (const [name, src] of Object.entries(d.device ?? {})) await put(`device/${name}`, src, `darwin.device.${name}`);
-    return { boot, strict: d.strict };
+    let metal = null;
+    if (d.metal) {
+      const glue = d.metal.glue
+        ? new URL(String(d.metal.glue), globalThis.location?.href).href
+        : new URL('gex_metal_page.js', new URL(this.#opts.baseUrl.replace(/\/*$/, '/'), globalThis.location?.href)).href;
+      metal = { glue, canvas: d.metal.canvas ?? null };
+    }
+    return { boot, strict: d.strict, allowStandIn: d.allowStandIn, metal };
   }
 
   /** The `darwin` option's disk0: `{ url, size, missing }`, the URL made

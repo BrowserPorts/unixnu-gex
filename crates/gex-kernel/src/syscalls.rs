@@ -7997,6 +7997,20 @@ pub fn kill_call(to: &KillTo<'_>, n: u64, a: [u64; 6]) -> SysResult {
     if signo > crate::signal::sig::MAX || tid <= 0 || (n == nr::TGKILL && tgid <= 0) {
         return Err(Errno::EINVAL);
     }
+    // In the page each thread is a Worker of its own, which holds its own
+    // thread's signal state and collects what is sent to it from the global
+    // kernel's table (hosts/browser sigs.rs `gather`): another thread of
+    // this process takes a thread-directed signal from there, as another
+    // process's thread does, and is woken by it.
+    if tid != to.tid && to.procs.is_shared() && to.procs.task_owner(tid) == Some(to.pid) {
+        if tgid != to.pid {
+            return Err(Errno::ESRCH);
+        }
+        if signo == 0 {
+            return Ok(0);
+        }
+        return to.procs.tkill(to.pid, to.pid, tid, signo).map(|_| 0);
+    }
     let target = if tid == to.tid { None } else { to.threads.get(tid) };
     // An id names one task in the whole system (`ProcTable::new_tid`). One
     // not of this process is another's thread: that process takes the

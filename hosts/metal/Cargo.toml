@@ -24,7 +24,7 @@ wasm-bindgen-futures = "=0.4.55"
 
 [target.'cfg(target_arch = "wasm32")'.dev-dependencies]
 # The compiler the executor builds with: the checks read the reference shader library with it.
-airwgsl = { git = "https://github.com/BrowserPorts/AirWgsl", rev = "16e99622d3523693afd9541c1c9b90bb6962b0b1" }
+airwgsl = { git = "https://github.com/BrowserPorts/AirWgsl", rev = "6a4e897c42888e9b057952520e40f6c7b356c253" }
 
 # The GPU Worker checked from where a process's kernel stands (tests/check_page.py).
 [[example]]

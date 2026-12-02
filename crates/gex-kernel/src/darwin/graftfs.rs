@@ -1089,6 +1089,7 @@ fn set_counters(volume: u32, devc: u8, handed: u64) {
 
 /// Record a graft made, with the host volume's counters as it left them.
 pub fn add(g: Graft, devc: u8, handed: u64) -> Arc<Graft> {
+    super::mountlist::assert_held("graftfs::add");
     set_counters(g.host_volume, devc, handed);
     let g = Arc::new(g);
     GRAFTS.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::clone(&g));

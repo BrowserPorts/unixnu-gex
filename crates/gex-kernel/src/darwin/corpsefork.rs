@@ -465,6 +465,7 @@ impl Kernel {
             map_max: self.dtask.map_max,
             map_min: self.dtask.map_min,
             strict: self.dtask.strict,
+            allow_stand_in: self.dtask.allow_stand_in,
             codesign: self.dtask.codesign.clone(),
             csflags: Arc::new(std::sync::atomic::AtomicU32::new(self.dtask.csflags.load(Ordering::Acquire))),
             cputype: self.dtask.cputype,

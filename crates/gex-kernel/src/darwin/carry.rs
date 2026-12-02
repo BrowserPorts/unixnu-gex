@@ -159,6 +159,7 @@ fn uncarried(t: &Task) -> Vec<&'static str> {
         rlim_cpu: _,
         vfs_iopolicy: _,
         strict: _,
+        allow_stand_in: _,
         platform: _,
         pidversion: _,
         pending_watchports: _,
@@ -368,6 +369,7 @@ pub fn put_task(t: &Task, p: &mut Put) -> Vec<&'static str> {
     p.u32(t.pcaction.load(Acquire));
     p.u32(t.csflags.load(Acquire));
     p.bool(t.strict);
+    p.bool(t.allow_stand_in);
     p.u32(t.platform.0);
     p.u32(t.platform.1);
     p.u64(t.dispatchqueue_serialno_offset);
@@ -701,6 +703,7 @@ pub fn get_task(g: &mut Get<'_>) -> Result<Task, Bad> {
     t.pcaction = Arc::new(AtomicU32::new(g.u32()?));
     t.csflags = Arc::new(AtomicU32::new(g.u32()?));
     t.strict = g.bool()?;
+    t.allow_stand_in = g.bool()?;
     t.platform = (g.u32()?, g.u32()?);
     t.dispatchqueue_serialno_offset = g.u64()?;
     t.dispatchqueue_label_offset = g.u64()?;
@@ -887,8 +890,12 @@ mod tests {
         assert!(g.done() && f.lost.is_empty());
         assert_eq!(f.plan, plan);
         assert_eq!((f.task.uniqueid, f.task.task_uniqueid, f.task.original_ppid), (child.dtask.uniqueid, child.dtask.task_uniqueid, child.dtask.original_ppid));
-        assert_eq!(f.task.vm.lock().pieces_at(base, base + 4 * P), child.dtask.vm.lock().pieces_at(base, base + 4 * P));
-        assert_eq!(mm.lock().vmas().iter().map(|v| (v.start, v.end, v.prot)).collect::<Vec<_>>(), child.mem.lock().vmas().iter().map(|v| (v.start, v.end, v.prot)).collect::<Vec<_>>());
+        let got_pieces = f.task.vm.lock().pieces_at(base, base + 4 * P);
+        let want_pieces = child.dtask.vm.lock().pieces_at(base, base + 4 * P);
+        assert_eq!(got_pieces, want_pieces);
+        let got_vmas: Vec<_> = mm.lock().vmas().iter().map(|v| (v.start, v.end, v.prot)).collect();
+        let want_vmas: Vec<_> = child.mem.lock().vmas().iter().map(|v| (v.start, v.end, v.prot)).collect();
+        assert_eq!(got_vmas, want_vmas);
         assert_eq!((f.thread_id, f.tsd), (child.signals.thread().darwin_id(), child.signals.thread().tsd()));
         assert_eq!((f.dyld_infos, f.dyld_infos_size, f.region), (0x1_8000_0000, 0x1000, Some(super::super::shregion::Env::arm64(false))));
         assert_eq!((f.exe_path.as_str(), f.argv.clone(), f.envp.clone()), ("/prog", k.argv.clone(), k.envp.clone()));
@@ -920,6 +927,7 @@ mod tests {
         t.pcaction.store(3, Release);
         t.csflags.store(0x2000_0301, Release);
         t.strict = true;
+        t.allow_stand_in = true;
         t.platform = (2, 0x000f_0000);
         t.dispatchqueue_serialno_offset = 0x18;
         t.dispatchqueue_label_offset = 0x78;
@@ -968,7 +976,7 @@ mod tests {
         assert_eq!(u.rlimits, t.rlimits);
         assert_eq!((u.textoff, u.cputype, u.uuid, &u.p_name.0[..4]), (0x4000, (0x0100_000c, 2), [7; 16], &b"prog"[..]));
         assert_eq!(u.cred, t.cred);
-        assert!(u.sugid && u.filter_msg && u.strict && u.ladvlock);
+        assert!(u.sugid && u.filter_msg && u.strict && u.allow_stand_in && u.ladvlock);
         assert_eq!(super::super::sandbox::mask_bytes(u.syscall_mask.as_ref().unwrap()), [0xa5; super::super::sandbox::MASK_BYTES]);
         assert!(u.mach_trap_mask.is_none());
         assert_eq!((u.kports.special.get(&4), u.kports.special_dead.contains(&9), u.kports.registered), (Some(&0x30), true, [Some(0x31), None, Some(0x32)]));

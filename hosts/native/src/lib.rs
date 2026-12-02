@@ -234,6 +234,8 @@ pub struct RunOptions {
     /// `GEX_DARWIN_STRICT=1`: stop at the first thing the Darwin kernel
     /// does not do.
     pub darwin_strict: bool,
+    /// `GEX_DARWIN_ALLOW_STAND_IN=1`: allow `darwin_stand_in` to continue under strict mode.
+    pub darwin_allow_stand_in: bool,
     /// The program's `LC_BUILD_VERSION` platform and SDK.
     pub darwin_platform: (u32, u32),
     /// The program's embedded code signature (`LC_CODE_SIGNATURE`).
@@ -294,6 +296,7 @@ impl Default for RunOptions {
             darwin_dyld_infos: 0,
             darwin_dyld_infos_size: 0,
             darwin_strict: false,
+            darwin_allow_stand_in: false,
             darwin_platform: (0, 0),
             darwin_code_signature: None,
             darwin_stacksize: 0,
@@ -1542,6 +1545,7 @@ fn run_process(
     kernel.darwin_dyld_infos_size = opts.darwin_dyld_infos_size;
     kernel.darwin_dyld_final = false;
     kernel.dtask.strict = opts.darwin_strict;
+    kernel.dtask.allow_stand_in = opts.darwin_allow_stand_in;
     kernel.dtask.platform = opts.darwin_platform;
     // The run's first program is exec'd as XNU execs its first process: it
     // takes the next pidversion (`proc_setpidversion`). An exec's and a

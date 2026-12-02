@@ -970,7 +970,8 @@ mod tests {
         let g = &mut super::super::ipc::wire::Get::new(&p.0);
         let (c, lost) = Entries::take_fork(g, &mut |_, _| None).unwrap();
         assert!(g.done() && lost.is_empty());
-        let (want, got) = (e.lock().pieces_at(0, 8 * K), c.lock().pieces_at(0, 8 * K));
+        let want = e.lock().pieces_at(0, 8 * K);
+        let got = c.lock().pieces_at(0, 8 * K);
         assert_eq!(want.len(), got.len());
         for ((ws, we, wa, wo), (gs, ge, ga, go)) in want.iter().zip(&got) {
             assert_eq!((ws, we, wo), (gs, ge, go));

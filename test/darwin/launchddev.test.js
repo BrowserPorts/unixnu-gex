@@ -38,8 +38,8 @@ export default async function (t) {
   await t.saveFile('console.txt', said);
   const lines = said.split('\n');
   eq("libignition's stages, as in gexc's boot as the web device", lines.filter((l) => l.startsWith('libignition: ')), native.ignition);
-  // Where the page's boot goes on from there: what it reports first.
-  for (const l of lines.filter((l) => l.includes('Darwin: not implemented: ')).slice(0, 5)) t.say(`page: ${l.slice(0, 300)}`);
-  t.say(`launchd ended ${JSON.stringify(st)}; gexc's ${native.status}`);
+  eq("the Darwin kernel's reports, as gexc's", lines.filter((l) => l.includes('Darwin: not implemented: ')).map((l) => l.slice(l.indexOf('not implemented: '))), native.unimplemented);
+  // Its status as gexc's: a death by a signal is 128 and its number.
+  eq('and its end', st.code, native.status, JSON.stringify(st));
   await sys.shutdown().catch(() => {});
 }

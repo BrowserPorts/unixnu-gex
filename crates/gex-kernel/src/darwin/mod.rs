@@ -341,8 +341,12 @@ pub struct Task {
     pub tcp_socks_gen: Option<u64>,
     pub tcp_watch: bool,
     /// `GEX_DARWIN_STRICT=1`: stop the process at the first thing it asks
-    /// for that this kernel does not do.
+    /// for that this kernel does not do (including stand-ins unless
+    /// `allow_stand_in` is explicitly enabled).
     pub strict: bool,
+    /// `GEX_DARWIN_ALLOW_STAND_IN=1`: allow `darwin_stand_in` to report and
+    /// continue even when `strict` is enabled.
+    pub allow_stand_in: bool,
     /// The program's `LC_BUILD_VERSION` platform and SDK (`p_platform`,
     /// `p_sdk`).
     pub platform: (u32, u32),
@@ -965,12 +969,15 @@ impl crate::syscalls::Kernel {
     }
 
     /// What a figure the process is given stands in for, said once per
-    /// process; unlike [`Self::darwin_unimplemented`] it does not stop a
-    /// strict run (the figure is what gex counts, and the report names
-    /// what it misses).
+    /// process. Under strict mode (`GEX_DARWIN_STRICT=1`), stops the process
+    /// unless `allow_stand_in` (`GEX_DARWIN_ALLOW_STAND_IN=1`) is explicitly set.
     pub fn darwin_stand_in(&mut self, what: &str) {
-        if self.dtask.said.insert(format!("stand-in: {what}")) || self.trace {
-            crate::darwin_say!("[gex:{}] Darwin: stand-in: {what}", self.pid);
+        let msg = format!("stand-in: {what}");
+        if self.dtask.said.insert(msg.clone()) || self.trace {
+            crate::darwin_say!("[gex:{}] Darwin: {msg}", self.pid);
+        }
+        if self.dtask.strict && !self.dtask.allow_stand_in && self.dtask.stop.is_none() {
+            self.dtask.stop = Some(msg);
         }
     }
 
@@ -1240,5 +1247,24 @@ mod tests {
         assert_eq!(direct(&mut m, 0, PLATFORM, &t, vm::MAP_MAX), Some(0));
         assert_eq!(m.read_u64(ctx::TPIDRRO as u64).unwrap(), 0);
         assert_eq!(t.tsd(), 0);
+    }
+
+    #[test]
+    fn darwin_stand_in_respects_strict_and_allow_stand_in() {
+        let mut k = crate::syscalls::Kernel::new(0, 0x10000, "/test".into());
+        k.darwin = true;
+        k.dtask.strict = true;
+        k.dtask.allow_stand_in = false;
+        k.darwin_stand_in("test-metric");
+        assert!(
+            k.darwin_strict_stop().is_some_and(|s| s.contains("stand-in: test-metric")),
+            "strict mode must stop on stand-in when allow_stand_in is false"
+        );
+        k.dtask.allow_stand_in = true;
+        k.darwin_stand_in("test-metric-allowed");
+        assert!(
+            k.darwin_strict_stop().is_none(),
+            "allow_stand_in = true lets stand-in continue under strict mode"
+        );
     }
 }

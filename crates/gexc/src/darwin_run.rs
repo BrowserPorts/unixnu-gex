@@ -101,6 +101,7 @@ pub fn run(mut ra: RunArgs, bytes: &[u8]) -> Result<ExitCode> {
     // profile the system boots with.
     ra.opts.darwin_boot = std::env::var_os("GEX_DARWIN_BOOT").map(PathBuf::from);
     ra.opts.darwin_strict = std::env::var("GEX_DARWIN_STRICT").is_ok_and(|v| v == "1");
+    ra.opts.darwin_allow_stand_in = std::env::var("GEX_DARWIN_ALLOW_STAND_IN").is_ok_and(|v| v == "1");
     // The test embedder's panel: the frames the framebuffer presents,
     // recorded into this directory.
     ra.opts.darwin_frames = std::env::var_os("GEX_DARWIN_FRAMES").map(PathBuf::from);

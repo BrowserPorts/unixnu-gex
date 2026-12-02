@@ -833,6 +833,10 @@ struct Inner {
     /// own, see `FileNode`), set by `utimensat`, a program's `mkdir` and
     /// seeding; sparse like `modes`, and a path without one reports 0.
     mtimes: BTreeMap<String, i64>,
+    /// A directory's or a link's other times, set by `utimensat` (its
+    /// access time, and both to the nanosecond); sparse like `mtimes`, and
+    /// a path without them reports none.
+    times: BTreeMap<String, super::Times>,
     /// The directories whose time in `mtimes` is their newest entry's, not
     /// their own: seeded without one (a tar that names no entry for a
     /// directory, a lazy list's parents), dated by what seeding dates in
@@ -964,6 +968,7 @@ impl Inner {
         }
         self.drop_ino(path);
         self.mtimes.remove(path);
+        self.times.remove(path);
         self.inferred.remove(path);
     }
 
@@ -1021,6 +1026,7 @@ impl Inner {
         rekey(&mut self.inos, from, to);
         rekey(&mut self.modes, from, to);
         rekey(&mut self.mtimes, from, to);
+        rekey(&mut self.times, from, to);
     }
 }
 
@@ -1092,16 +1098,23 @@ impl TmpFs {
 
     /// `utimensat` with the change time given (see
     /// [`FileHandle::set_times_now`]). A file keeps both times to the
-    /// nanosecond; anything else keeps whole-second modification times.
+    /// nanosecond; anything else keeps whole-second modification times in
+    /// `mtimes`, and its access time and both times' nanoseconds beside.
     pub fn set_times_now(&self, path: &str, atime: Option<(i64, u32)>, mtime: Option<(i64, u32)>, now: i64) -> Result<(), Errno> {
         let mut inner = self.inner.lock().unwrap();
         match inner.nodes.get(path) {
             None => return Err(Errno::ENOENT),
             Some(Node::File(f)) => f.set_times(atime, mtime, now),
             Some(_) => {
-                if let Some((s, _)) = mtime {
+                if let Some((s, ns)) = mtime {
                     inner.mtimes.insert(path.to_string(), s);
                     inner.inferred.remove(path);
+                    inner.times.entry(path.to_string()).or_default().mtime_ns = ns;
+                }
+                if let Some((s, ns)) = atime {
+                    let t = inner.times.entry(path.to_string()).or_default();
+                    t.atime = s;
+                    t.atime_ns = ns;
                 }
             }
         }
@@ -1195,6 +1208,9 @@ impl TmpFs {
         }
         if let Some(t) = inner.mtimes.remove(from) {
             inner.mtimes.insert(to.to_string(), t);
+        }
+        if let Some(t) = inner.times.remove(from) {
+            inner.times.insert(to.to_string(), t);
         }
         inner.nodes.insert(to.to_string(), node);
         inner.inos.insert(to.to_string(), ino);
@@ -1717,6 +1733,7 @@ impl TmpFs {
                     mtime: mtime(),
                     nlink: TmpFs::dir_nlink(inner, path),
                     mode: inner.modes.get(path).copied().unwrap_or(d.mode),
+                    times: inner.times.get(path).cloned().unwrap_or_default(),
                     ..d
                 })
             }
@@ -1729,7 +1746,7 @@ impl TmpFs {
                 nlink: 1,
                 rdev: 0,
                 dev: 0,
-                times: Default::default(),
+                times: inner.times.get(path).cloned().unwrap_or_default(),
             }),
             Node::Socket => Ok(Metadata {
                 file_type: FileType::Socket,
@@ -2625,6 +2642,7 @@ impl FileSystem for TmpFs {
         inner.drop_ino(path);
         inner.modes.remove(path);
         inner.mtimes.remove(path);
+        inner.times.remove(path);
         inner.inferred.remove(path);
         inner.entries_changed(path, now());
         if let Some(own) = own {

@@ -557,10 +557,13 @@ pub fn put_exec(k: &crate::syscalls::Kernel, img: &super::execve::Image, p: &mut
     let tid = if k.sig_tid != 0 { k.sig_tid } else { k.tid };
     let others = t.threads.map.keys().any(|&i| i != tid);
     let me = t.threads.map.get(&tid);
+    // (an abort the switch marked, a signal it posted to the thread, cross
+    // below with its signal state)
     let fresh_but_sig = me.is_none_or(|d| {
         let mut f = super::thread::DThread::default();
         f.sig = d.sig;
         f.vtimer_saves = d.vtimer_saves;
+        f.job_abort = d.job_abort;
         format!("{d:?}") == format!("{f:?}")
     });
     if others || !fresh_but_sig {
@@ -581,6 +584,25 @@ pub fn put_exec(k: &crate::syscalls::Kernel, img: &super::execve::Image, p: &mut
         p.u64(v.interval);
         p.u64(v.value);
     }
+    // The signals pending for the new thread (a SIGKILL the switch posted
+    // to it, `exec_failure_reason`'s), each with its sender, its exit
+    // reason, and its abort.
+    let ts = k.signals.thread();
+    let pending = ts.pending();
+    p.u64(pending);
+    for s in (1..=64u32).filter(|&s| pending & (1u64 << (s - 1)) != 0) {
+        p.opt(ts.source(s), |p, src| {
+            p.u32(src.code as u32);
+            p.u32(src.pid as u32);
+            p.u32(src.uid);
+        });
+    }
+    let reason = ts.exit_reason();
+    if reason.as_ref().is_some_and(|n| super::reason::note_encode(n).is_none()) {
+        lost.push("thread's exit reason");
+    }
+    p.opt(reason.as_ref().and_then(super::reason::note_encode), |p, b| p.bytes(&b));
+    p.bool(me.is_some_and(|d| d.job_abort));
     put_image(img, p);
     p.u64(k.signals.thread().darwin_id());
     let (user, sys) = k.procs.dead_cpu(k.pid);
@@ -600,6 +622,11 @@ pub struct Execed {
     /// inherited them.
     pub realtimer: super::itimer::Itimerval,
     pub vtimers: [super::itimer::Itimerval; 2],
+    /// The signals pending for its new thread, each with its sender, its
+    /// exit reason, and whether it is to abort.
+    pub thread_pending: Vec<(u32, Option<crate::signal::Source>)>,
+    pub thread_reason: Option<crate::signal::Note>,
+    pub job_abort: bool,
     pub image: super::execve::Image,
     pub thread_id: u64,
     pub dead_cpu: (u64, u64),
@@ -618,10 +645,21 @@ pub fn take_exec(g: &mut Get<'_>) -> Result<Execed, Bad> {
     for v in tv.iter_mut() {
         *v = super::itimer::Itimerval { interval: g.u64()?, value: g.u64()? };
     }
+    let pending = g.u64()?;
+    let mut thread_pending = Vec::new();
+    for s in (1..=64u32).filter(|&s| pending & (1u64 << (s - 1)) != 0) {
+        let src = g.opt(|g| Ok(crate::signal::Source { code: g.u32()? as i32, pid: g.u32()? as i32, uid: g.u32()? }))?;
+        thread_pending.push((s, src));
+    }
+    let thread_reason = match g.opt(|g| g.bytes())? {
+        Some(b) => Some(super::reason::note_decode(&b).ok_or(Bad(0, "a thread's exit reason"))?),
+        None => None,
+    };
+    let job_abort = g.bool()?;
     let image = get_image(g)?;
     let thread_id = g.u64()?;
     let dead_cpu = (g.u64()?, g.u64()?);
-    Ok(Execed { task, sig, realtimer: tv[0], vtimers: [tv[1], tv[2]], image, thread_id, dead_cpu, dead_runnable: g.u64()?, dead_instructions: g.u64()? })
+    Ok(Execed { task, sig, realtimer: tv[0], vtimers: [tv[1], tv[2]], thread_pending, thread_reason, job_abort, image, thread_id, dead_cpu, dead_runnable: g.u64()?, dead_instructions: g.u64()? })
 }
 
 /// The task [`put_task`] put.

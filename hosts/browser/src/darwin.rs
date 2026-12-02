@@ -1066,7 +1066,7 @@ fn exec_started(h: &mut Host, g: &mut gex_kernel::darwin::ipc::wire::Get<'_>) ->
         let tid = k.tid;
         k.thread_sig(tid);
     }
-    k.darwin_exec_resume(e.sig, e.realtimer, e.vtimers);
+    k.darwin_exec_resume(e.sig, e.realtimer, e.vtimers, &e.thread_pending, e.thread_reason, e.job_abort);
     let img = e.image;
     let loaded = match k.darwin_load_image(&img) {
         Ok(l) => l,

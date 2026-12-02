@@ -311,6 +311,21 @@ pub mod op {
     /// ([`crate::proc::ProcTable::jetsam_kill`]): the request its pid, its
     /// termination bits and its encoded exit reason.
     pub const JETSAM_KILL: u32 = 100;
+    /// The system's POSIX semaphores, which the global kernel keeps for
+    /// the processes of the page ([`super::psem::serve`]): a name looked up,
+    /// one made, its creator asked (or claimed), a process's open or close
+    /// of one, a name unlinked, a trywait, a post, a wait queued, a queued
+    /// wait taken back, and the waits a process was handed.
+    pub const PSEM_LOOKUP: u32 = 101;
+    pub const PSEM_CREATE: u32 = 102;
+    pub const PSEM_CREATOR: u32 = 103;
+    pub const PSEM_REF: u32 = 104;
+    pub const PSEM_UNLINK: u32 = 105;
+    pub const PSEM_TRYWAIT: u32 = 106;
+    pub const PSEM_POST: u32 = 107;
+    pub const PSEM_WAIT: u32 = 108;
+    pub const PSEM_CANCEL: u32 = 109;
+    pub const PSEM_HANDED: u32 = 110;
 }
 
 /// Pid 1, Darwin's first process, in the kernel's group and session in
@@ -1350,6 +1365,7 @@ pub fn serve(op: u32, req: &[u8], out: &mut [u8]) -> i64 {
         op::NX => super::disknode::serve(req, out),
         op::VNUSE | op::VNUSE_BUSY => super::vnuse::serve(op, req, out),
         op::PNOTE_LISTEN | op::PNOTE_FORGET | op::PNOTE_POST | op::PNOTE_TAKE => crate::procnote::serve(op, req, out),
+        op::PSEM_LOOKUP..=op::PSEM_HANDED => super::psem::serve(op, req, out),
         op::CHILD_END_TAKE => {
             let (Some(p), 4, 15..) = (system_procs(), req.len(), out.len()) else { return -EINVAL };
             let pid = i32::from_le_bytes(req.try_into().unwrap());
@@ -1932,7 +1948,7 @@ mod tests {
 
     #[test]
     fn every_call_has_a_number_of_its_own() {
-        let mut all = vec![op::NEXT, op::ORIGIN, op::SYSTEM_STRING, op::TC_SET_STATIC, op::TC_QUERY, op::TC_HAS_UUID, op::TC_LOAD, op::TC_BOOT_LOADED, op::TC_MARK_LOADED, op::CO_FORK, op::CO_ADOPT_CORPSE, op::CO_EXEC, op::CO_MEMBERSHIP, op::CO_THREAD_GROUP, op::CO_PRIVILEGED, op::CO_LEADER, op::CO_TASK_TERMINATED, op::CO_ACTIVATE, op::CO_RELEASE, op::CO_PLACE, op::CO_LIST, op::CO_CREATE, op::CO_TERMINATE, op::CO_KIND, op::CO_SET_NAME, op::HELD_CLAIM, op::HELD_HOLDER, op::HELD_LET_GO, op::HELD_ANY, op::HELD_TOUCH, op::HELD_COUNT, op::VALUE, op::BOOT_PAYLOAD, op::DEV_TIMES, op::MAILBOX_PUT, op::MAILBOX_TAKE, op::IPC_TAKE, op::IPC_PUT, op::IPC_LOST, op::WHOLE_TAKE, op::WHOLE_PUT, op::SCHED, op::PROC_SEED, op::RECORD_PUT, op::RECORD_GET, op::RECORD_EXITED, op::CHANGE_POST, op::CHANGE_TAKE, op::CHANGE_DONE, op::CHANGE_STATE, op::JOB_SET, op::DWAIT, op::SPAWN_ACK, op::SPAWN_TAKE, op::EXECED, op::DSETPGID, op::SPAWN_POLICY, op::NX, op::VNUSE, op::VNUSE_BUSY, op::PROC_LIST, op::PNOTE_LISTEN, op::PNOTE_FORGET, op::PNOTE_POST, op::PNOTE_TAKE, op::CHILD_END_TAKE, op::XHIGHBITS_TAKE, op::UID_NICE, op::STOPPED_TO_PARENT, op::SET_NICE, op::XSTAT, op::LTERM, op::SET_END, op::JETSAM_KILL];
+        let mut all = vec![op::NEXT, op::ORIGIN, op::SYSTEM_STRING, op::TC_SET_STATIC, op::TC_QUERY, op::TC_HAS_UUID, op::TC_LOAD, op::TC_BOOT_LOADED, op::TC_MARK_LOADED, op::CO_FORK, op::CO_ADOPT_CORPSE, op::CO_EXEC, op::CO_MEMBERSHIP, op::CO_THREAD_GROUP, op::CO_PRIVILEGED, op::CO_LEADER, op::CO_TASK_TERMINATED, op::CO_ACTIVATE, op::CO_RELEASE, op::CO_PLACE, op::CO_LIST, op::CO_CREATE, op::CO_TERMINATE, op::CO_KIND, op::CO_SET_NAME, op::HELD_CLAIM, op::HELD_HOLDER, op::HELD_LET_GO, op::HELD_ANY, op::HELD_TOUCH, op::HELD_COUNT, op::VALUE, op::BOOT_PAYLOAD, op::DEV_TIMES, op::MAILBOX_PUT, op::MAILBOX_TAKE, op::IPC_TAKE, op::IPC_PUT, op::IPC_LOST, op::WHOLE_TAKE, op::WHOLE_PUT, op::SCHED, op::PROC_SEED, op::RECORD_PUT, op::RECORD_GET, op::RECORD_EXITED, op::CHANGE_POST, op::CHANGE_TAKE, op::CHANGE_DONE, op::CHANGE_STATE, op::JOB_SET, op::DWAIT, op::SPAWN_ACK, op::SPAWN_TAKE, op::EXECED, op::DSETPGID, op::SPAWN_POLICY, op::NX, op::VNUSE, op::VNUSE_BUSY, op::PROC_LIST, op::PNOTE_LISTEN, op::PNOTE_FORGET, op::PNOTE_POST, op::PNOTE_TAKE, op::CHILD_END_TAKE, op::XHIGHBITS_TAKE, op::UID_NICE, op::STOPPED_TO_PARENT, op::SET_NICE, op::XSTAT, op::LTERM, op::SET_END, op::JETSAM_KILL, op::PSEM_LOOKUP, op::PSEM_CREATE, op::PSEM_CREATOR, op::PSEM_REF, op::PSEM_UNLINK, op::PSEM_TRYWAIT, op::PSEM_POST, op::PSEM_WAIT, op::PSEM_CANCEL, op::PSEM_HANDED];
         let n = all.len();
         all.sort_unstable();
         all.dedup();

@@ -11223,6 +11223,16 @@ fn adopt_fds_text(text: &str) -> i32 {
         }
         n
     };
+    // The table is the carried one alone: a standard descriptor its
+    // process had closed is closed here too, not the console this Worker's
+    // kernel started with (`install_console`).
+    let named: std::collections::BTreeSet<i32> = text.lines().filter(|l| !l.starts_with("m ")).filter_map(|l| l.split(' ').next()?.parse().ok()).collect();
+    for fd in 0..=2 {
+        let console = fds.get(fd).is_ok_and(|f| matches!(f.path.as_str(), "/dev/stdin" | "/dev/stdout" | "/dev/stderr"));
+        if !named.contains(&fd) && console {
+            let _ = fds.close(fd);
+        }
+    }
     ADOPTED_EPOLLS.with(|m| *m.borrow_mut() = None);
     n
 }

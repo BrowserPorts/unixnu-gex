@@ -11413,13 +11413,19 @@ fn rebuild_carried(
         // `/proc` are per-process, so `/dev/null` is not in the shared
         // filesystem by name.
         use gex_kernel::vfs::FileSystem;
-        let handle = ns
-            .open(path, flags, 0)
-            .or_else(|e| match global_root() {
-                Some(root) => root.open(path.trim_start_matches('/'), flags, 0),
-                None => Err(e),
-            })
-            .map_err(|e| format!("errno {}", e.0))?;
+        // An `O_PATH` description is of the name, as its open made it (a
+        // Darwin O_SYMLINK's of a link itself, with `O_NOFOLLOW`).
+        let handle = if flags & oflags::O_PATH != 0 {
+            let md = if flags & oflags::O_NOFOLLOW != 0 { ns.metadata_nofollow(path) } else { ns.metadata(path) };
+            Arc::new(gex_kernel::vfs::PathHandle(md.map_err(|e| format!("errno {}", e.0))?)) as Arc<dyn gex_kernel::vfs::FileHandle>
+        } else {
+            ns.open(path, flags, 0)
+                .or_else(|e| match global_root() {
+                    Some(root) => root.open(path.trim_start_matches('/'), flags, 0),
+                    None => Err(e),
+                })
+                .map_err(|e| format!("errno {}", e.0))?
+        };
         let f = OpenFile::new(handle, path.to_string(), flags, acc != oflags::O_WRONLY, acc != oflags::O_RDONLY);
         f.set_offset(offset);
         f

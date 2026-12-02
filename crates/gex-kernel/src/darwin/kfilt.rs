@@ -1637,6 +1637,9 @@ impl Kernel {
     /// The vnode notes the process's knotes were sent: each knote told
     /// (`KNOTE(&vp->v_knotes, hint)`); whether any was.
     pub(crate) fn darwin_vnode_knotes(&mut self) -> bool {
+        // (in the page, the notes the global kernel left for this process
+        // first, which its listeners put in its inbox)
+        crate::vnote::take_inbox();
         let notes = std::mem::take(&mut *self.dtask.kevents.vnote_inbox.lock().unwrap_or_else(|e| e.into_inner()));
         for &(n, hint) in &notes {
             if self.knote_exists(n) {

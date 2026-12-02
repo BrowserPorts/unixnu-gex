@@ -262,6 +262,7 @@ pub fn process_exited(pid: i32) -> bool {
     super::vnuse::system_exited(pid);
     crate::procnote::system_exited(pid);
     super::psem::system_exited(pid);
+    crate::vnote::system_exited(pid);
     let changes = super::share::record_process_exited(pid);
     let whole = super::share::whole_exited(pid);
     super::ipc::wire::process_exited(pid) || whole || changes

@@ -326,6 +326,13 @@ pub mod op {
     pub const PSEM_WAIT: u32 = 108;
     pub const PSEM_CANCEL: u32 = 109;
     pub const PSEM_HANDED: u32 = 110;
+    /// The page's vnode notes on the global kernel's tree
+    /// ([`crate::vnote::serve`]): a process's listen, its forget, its
+    /// notes taken, and a note a process posts.
+    pub const VNOTE_LISTEN: u32 = 111;
+    pub const VNOTE_FORGET: u32 = 112;
+    pub const VNOTE_TAKE: u32 = 113;
+    pub const VNOTE_POST: u32 = 114;
 }
 
 /// Pid 1, Darwin's first process, in the kernel's group and session in
@@ -1366,6 +1373,7 @@ pub fn serve(op: u32, req: &[u8], out: &mut [u8]) -> i64 {
         op::VNUSE | op::VNUSE_BUSY => super::vnuse::serve(op, req, out),
         op::PNOTE_LISTEN | op::PNOTE_FORGET | op::PNOTE_POST | op::PNOTE_TAKE => crate::procnote::serve(op, req, out),
         op::PSEM_LOOKUP..=op::PSEM_HANDED => super::psem::serve(op, req, out),
+        op::VNOTE_LISTEN | op::VNOTE_FORGET | op::VNOTE_TAKE | op::VNOTE_POST => crate::vnote::serve(op, req, out),
         op::CHILD_END_TAKE => {
             let (Some(p), 4, 15..) = (system_procs(), req.len(), out.len()) else { return -EINVAL };
             let pid = i32::from_le_bytes(req.try_into().unwrap());
@@ -1948,7 +1956,7 @@ mod tests {
 
     #[test]
     fn every_call_has_a_number_of_its_own() {
-        let mut all = vec![op::NEXT, op::ORIGIN, op::SYSTEM_STRING, op::TC_SET_STATIC, op::TC_QUERY, op::TC_HAS_UUID, op::TC_LOAD, op::TC_BOOT_LOADED, op::TC_MARK_LOADED, op::CO_FORK, op::CO_ADOPT_CORPSE, op::CO_EXEC, op::CO_MEMBERSHIP, op::CO_THREAD_GROUP, op::CO_PRIVILEGED, op::CO_LEADER, op::CO_TASK_TERMINATED, op::CO_ACTIVATE, op::CO_RELEASE, op::CO_PLACE, op::CO_LIST, op::CO_CREATE, op::CO_TERMINATE, op::CO_KIND, op::CO_SET_NAME, op::HELD_CLAIM, op::HELD_HOLDER, op::HELD_LET_GO, op::HELD_ANY, op::HELD_TOUCH, op::HELD_COUNT, op::VALUE, op::BOOT_PAYLOAD, op::DEV_TIMES, op::MAILBOX_PUT, op::MAILBOX_TAKE, op::IPC_TAKE, op::IPC_PUT, op::IPC_LOST, op::WHOLE_TAKE, op::WHOLE_PUT, op::SCHED, op::PROC_SEED, op::RECORD_PUT, op::RECORD_GET, op::RECORD_EXITED, op::CHANGE_POST, op::CHANGE_TAKE, op::CHANGE_DONE, op::CHANGE_STATE, op::JOB_SET, op::DWAIT, op::SPAWN_ACK, op::SPAWN_TAKE, op::EXECED, op::DSETPGID, op::SPAWN_POLICY, op::NX, op::VNUSE, op::VNUSE_BUSY, op::PROC_LIST, op::PNOTE_LISTEN, op::PNOTE_FORGET, op::PNOTE_POST, op::PNOTE_TAKE, op::CHILD_END_TAKE, op::XHIGHBITS_TAKE, op::UID_NICE, op::STOPPED_TO_PARENT, op::SET_NICE, op::XSTAT, op::LTERM, op::SET_END, op::JETSAM_KILL, op::PSEM_LOOKUP, op::PSEM_CREATE, op::PSEM_CREATOR, op::PSEM_REF, op::PSEM_UNLINK, op::PSEM_TRYWAIT, op::PSEM_POST, op::PSEM_WAIT, op::PSEM_CANCEL, op::PSEM_HANDED];
+        let mut all = vec![op::NEXT, op::ORIGIN, op::SYSTEM_STRING, op::TC_SET_STATIC, op::TC_QUERY, op::TC_HAS_UUID, op::TC_LOAD, op::TC_BOOT_LOADED, op::TC_MARK_LOADED, op::CO_FORK, op::CO_ADOPT_CORPSE, op::CO_EXEC, op::CO_MEMBERSHIP, op::CO_THREAD_GROUP, op::CO_PRIVILEGED, op::CO_LEADER, op::CO_TASK_TERMINATED, op::CO_ACTIVATE, op::CO_RELEASE, op::CO_PLACE, op::CO_LIST, op::CO_CREATE, op::CO_TERMINATE, op::CO_KIND, op::CO_SET_NAME, op::HELD_CLAIM, op::HELD_HOLDER, op::HELD_LET_GO, op::HELD_ANY, op::HELD_TOUCH, op::HELD_COUNT, op::VALUE, op::BOOT_PAYLOAD, op::DEV_TIMES, op::MAILBOX_PUT, op::MAILBOX_TAKE, op::IPC_TAKE, op::IPC_PUT, op::IPC_LOST, op::WHOLE_TAKE, op::WHOLE_PUT, op::SCHED, op::PROC_SEED, op::RECORD_PUT, op::RECORD_GET, op::RECORD_EXITED, op::CHANGE_POST, op::CHANGE_TAKE, op::CHANGE_DONE, op::CHANGE_STATE, op::JOB_SET, op::DWAIT, op::SPAWN_ACK, op::SPAWN_TAKE, op::EXECED, op::DSETPGID, op::SPAWN_POLICY, op::NX, op::VNUSE, op::VNUSE_BUSY, op::PROC_LIST, op::PNOTE_LISTEN, op::PNOTE_FORGET, op::PNOTE_POST, op::PNOTE_TAKE, op::CHILD_END_TAKE, op::XHIGHBITS_TAKE, op::UID_NICE, op::STOPPED_TO_PARENT, op::SET_NICE, op::XSTAT, op::LTERM, op::SET_END, op::JETSAM_KILL, op::PSEM_LOOKUP, op::PSEM_CREATE, op::PSEM_CREATOR, op::PSEM_REF, op::PSEM_UNLINK, op::PSEM_TRYWAIT, op::PSEM_POST, op::PSEM_WAIT, op::PSEM_CANCEL, op::PSEM_HANDED, op::VNOTE_LISTEN, op::VNOTE_FORGET, op::VNOTE_TAKE, op::VNOTE_POST];
         let n = all.len();
         all.sort_unstable();
         all.dedup();

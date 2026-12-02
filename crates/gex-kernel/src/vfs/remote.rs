@@ -315,6 +315,17 @@ impl FileSystem for RemoteFs {
         true
     }
 
+    /// The global kernel's tree's vnode, as the processes of the page name
+    /// it ([`crate::vnote::PAGE_ROOT`]).
+    fn watch_key(&self, path: &str) -> Result<(Option<crate::inotify::Key>, bool), Errno> {
+        let md = self.metadata_nofollow(path)?;
+        Ok((Some(crate::inotify::Key { fs: crate::vnote::PAGE_ROOT, ino: md.ino }), md.file_type == FileType::Directory))
+    }
+
+    fn watch_key_of(&self, ino: u64) -> Option<crate::inotify::Key> {
+        Some(crate::inotify::Key { fs: crate::vnote::PAGE_ROOT, ino })
+    }
+
     fn open(&self, path: &str, flags: u64, mode: u32) -> Result<Arc<dyn FileHandle>, Errno> {
         let p = path.as_bytes();
         let (a, n) = at(p);

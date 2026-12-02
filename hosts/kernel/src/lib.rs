@@ -2397,6 +2397,13 @@ pub extern "C" fn k_darwin_boot_from_launchd() {
     gex_kernel::darwin::kern::system_boots_from_launchd();
 }
 
+/// The page runs a Darwin system: the root's links keep extended
+/// attributes, as its APFS volumes' do (`TmpFs::keep_link_xattrs`).
+#[no_mangle]
+pub extern "C" fn k_darwin_root() {
+    rootfs().keep_link_xattrs();
+}
+
 /// Pid 1 is the kernel's own, with no program (`ProcTable::set_virtual_init`):
 /// the host collects what it starts as pid 1's child, an orphan that ends is
 /// let go here, and a signal to pid 1 is ignored.

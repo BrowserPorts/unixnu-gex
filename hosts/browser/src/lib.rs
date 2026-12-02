@@ -10917,10 +10917,13 @@ pub(crate) fn stage_fork_fds(h: &Host, child: i32, maps: bool) {
         let Some(name) = carry_name(&file, child) else {
             continue;
         };
+        // Its descriptor flags: close-on-exec, and (a Darwin spawn's child
+        // keeps it, `fdt_fork`) close-on-fork.
+        let fdflags = cloexec as i32 | (h.kernel.fds.clofork(fd) as i32) << 1;
         out.push_str(&format!(
             "{} {} {} {} {}\n",
             fd,
-            cloexec as i32,
+            fdflags,
             file.flags(),
             file.offset(),
             name
@@ -11233,7 +11236,10 @@ fn adopt_fds_text(text: &str) -> i32 {
                     continue;
                 }
             };
-            if fds.install(fd, file, cloexec != 0).is_ok() {
+            if fds.install(fd, file, cloexec & 1 != 0).is_ok() {
+                if cloexec & 2 != 0 {
+                    let _ = fds.set_clofork(fd, true);
+                }
                 n += 1;
             }
         }

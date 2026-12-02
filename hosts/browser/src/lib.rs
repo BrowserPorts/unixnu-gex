@@ -10961,6 +10961,13 @@ fn carry_name(file: &gex_kernel::file::OpenFile, holder: i32) -> Option<String> 
         pty_note("hands on", id, master as i32, holder);
         return Some(file.path.clone());
     }
+    // A Darwin POSIX semaphore of the system's (the global kernel's): one
+    // more open of it, `holder`'s.
+    if let Some(p) = Arc::clone(&file.handle).as_posix_sem() {
+        let id = p.global?;
+        gex_kernel::darwin::psem::sys_ref(id, holder, true);
+        return Some(format!("psemsys:{id}:{}:{}:{}:{}", p.mode, p.uid, p.gid, p.name));
+    }
     // A memfd going to another process, a fork's child or a receiver of
     // SCM_RIGHTS: its bytes move into the global kernel first, so the two
     // processes share one file (and their shared mappings of it meet as any
@@ -11170,6 +11177,8 @@ pub(crate) fn give_back_staged_fds(text: &str, holder: i32) {
         };
         if let Some(id) = pipe_id(path) {
             unsafe { k_pipe_close_end(id, (flags & oflags::ACCMODE != oflags::O_RDONLY) as i32, holder) };
+        } else if let Some((id, ..)) = psem_ref(path) {
+            gex_kernel::darwin::psem::sys_ref(id, holder, false);
         } else if let Some((id, master)) = pty_ref(path) {
             unsafe { k_pty_close_end(id, master as i32, holder) };
         } else if path.starts_with("pidfd:") || path.starts_with("epoll:") || path.starts_with('/') {
@@ -11177,6 +11186,13 @@ pub(crate) fn give_back_staged_fds(text: &str, holder: i32) {
             warn_line(&format!("gex: a descriptor staged for process {holder} ({path}) could not be given back: {e}\n"));
         }
     }
+}
+
+/// A carried Darwin POSIX semaphore of the system's ([`carry_name`]): its
+/// id there, mode, owner, group and name.
+fn psem_ref(path: &str) -> Option<(u64, u32, u32, u32, &str)> {
+    let mut p = path.strip_prefix("psemsys:")?.splitn(5, ':');
+    Some((p.next()?.parse().ok()?, p.next()?.parse().ok()?, p.next()?.parse().ok()?, p.next()?.parse().ok()?, p.next()?))
 }
 
 /// [`gex_adopt_fds`]'s work, on `stage_fork_fds`'s text.
@@ -11265,7 +11281,9 @@ fn rebuild_carried(
     use gex_kernel::file::OpenFile;
     use gex_kernel::fs::oflags;
     let acc = flags & oflags::ACCMODE;
-    let file = if let Some(id) = pipe_id(path) {
+    let file = if let Some((id, mode, uid, gid, name)) = psem_ref(path) {
+        OpenFile::new(gex_kernel::darwin::psem::system_handle(id, name, mode, uid, gid), format!("/psem:{name}"), flags, acc != oflags::O_WRONLY, acc != oflags::O_RDONLY)
+    } else if let Some(id) = pipe_id(path) {
         let r = global_pipes().ok_or("no global kernel")?;
         let write = acc != oflags::O_RDONLY;
         OpenFile::new(

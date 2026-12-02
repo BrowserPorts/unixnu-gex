@@ -876,6 +876,9 @@ impl Kernel {
 
     /// Wake the threads whose lock requests were granted a turn.
     pub(crate) fn darwin_lock_wakes(&mut self, m: &mut GuestMem<'_>) {
+        // (in the page, and the semaphore waits the global kernel handed a
+        // wakeup)
+        super::psem::take_handed(&self.dtask.lock_wakes);
         let tids = std::mem::take(&mut *self.dtask.lock_wakes.lock().unwrap_or_else(|e| e.into_inner()));
         for tid in tids {
             self.darwin_wake(m, tid, WaitResult::Awakened);

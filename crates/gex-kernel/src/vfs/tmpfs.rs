@@ -1038,6 +1038,10 @@ struct Shared {
     /// The files a bundle's index named, by path as it named them, until
     /// the bundle ends ([`TmpFs::add_pending`], [`TmpFs::fill_pending`]).
     pending: Mutex<std::collections::HashMap<String, Arc<FileNode>>>,
+    /// A link keeps extended attributes, as APFS's do: the tree is a
+    /// Darwin system's ([`TmpFs::keep_link_xattrs`]). Otherwise a link's
+    /// `user.` attributes are refused, as Linux refuses them.
+    link_xattrs: core::sync::atomic::AtomicBool,
 }
 
 impl Shared {
@@ -1276,7 +1280,7 @@ impl TmpFs {
         inner.nodes.insert(String::new(), Node::Dir);
         inner.set_ino(String::new(), 1);
         TmpFs {
-            inner: Arc::new(Shared { m: RwLock::new(inner), gate: Default::default(), store: Default::default(), pending: Default::default() }),
+            inner: Arc::new(Shared { m: RwLock::new(inner), gate: Default::default(), store: Default::default(), pending: Default::default(), link_xattrs: Default::default() }),
         }
     }
 
@@ -1286,6 +1290,13 @@ impl TmpFs {
     /// Linux's tmpfs does.
     pub fn use_store(&self) {
         self.inner.store.store(true, Ordering::Relaxed);
+    }
+
+    /// The tree is a Darwin system's: its links keep extended attributes,
+    /// as an APFS volume's do (`setxattr` with XATTR_NOFOLLOW, and the
+    /// records of a link's owner, group, mode and flags).
+    pub fn keep_link_xattrs(&self) {
+        self.inner.link_xattrs.store(true, Ordering::Relaxed);
     }
 
     fn stored(&self) -> bool {
@@ -2473,6 +2484,7 @@ impl FileSystem for TmpFs {
         };
         let ino = TmpFs::ino_of(&inner, path);
         let changes = !matches!(op, super::XattrOp::Get { .. } | super::XattrOp::List { .. });
+        let symlink = symlink && !self.inner.link_xattrs.load(Ordering::Relaxed);
         let r = inner.xattr(ino, symlink, op);
         if changes && r.is_ok() {
             note_path(&inner, fs_key(&self.inner), path, crate::inotify::mask::ATTRIB);
@@ -2762,6 +2774,25 @@ fn reserve(data: &mut Vec<u8>, len: usize) -> Result<(), Errno> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A link's `user.` attributes are refused, as Linux refuses them,
+    /// unless the tree is a Darwin system's, whose links keep them as
+    /// APFS's do.
+    #[test]
+    fn a_link_keeps_attributes_only_in_a_darwin_tree() {
+        let set = |fs: &TmpFs| crate::vfs::FileSystem::xattr(fs, "l", crate::vfs::XattrOp::Set { name: "user.a", value: b"v", flags: 0 });
+        let fs = TmpFs::new();
+        fs.add_file("f", b"x".to_vec());
+        crate::vfs::FileSystem::symlink(&fs, "f", "l").unwrap();
+        assert_eq!(set(&fs), Err(Errno::EPERM));
+        fs.keep_link_xattrs();
+        assert_eq!(set(&fs), Ok(0));
+        let mut buf = [0u8; 8];
+        assert_eq!(crate::vfs::FileSystem::xattr(&fs, "l", crate::vfs::XattrOp::Get { name: "user.a", buf: &mut buf }), Ok(1));
+        assert_eq!(&buf[..1], b"v");
+        let mut buf = [0u8; 8];
+        assert_eq!(crate::vfs::FileSystem::xattr(&fs, "f", crate::vfs::XattrOp::Get { name: "user.a", buf: &mut buf }), Err(Errno::ENODATA), "the link's own, not its target's");
+    }
 
     /// A whole-file copy (`copy_file_range` into an empty file) shares the
     /// source's bytes until written: each file's writes are its own, a

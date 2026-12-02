@@ -57,9 +57,12 @@ export class Programs {
   /** At boot: pid 1 (a program, `init`, or the kernel's own). `launchd`:
    *  the init is Darwin's launchd, from which the Darwin system boots with
    *  the kernel's mounts alone (`k_darwin_boot_from_launchd`), before its
-   *  process opens anything. */
-  async start({ init, launchd = false }) {
+   *  process opens anything. `darwin`: the page runs a Darwin system, whose
+   *  root keeps its links' extended attributes as APFS does
+   *  (`k_darwin_root`). */
+  async start({ init, launchd = false, darwin = false }) {
     const list = [];
+    if (darwin) list.push({ f: 'k_darwin_root', a: [] });
     if (!init) list.push({ f: 'k_init_virtual', a: [1] }, { f: 'k_proc_set_info', a: [INIT, { in: 'init\ninit\0' }] });
     if (init && launchd) list.push({ f: 'k_darwin_boot_from_launchd', a: [] });
     list.push({ f: 'k_proc_queue', a: [INIT] });

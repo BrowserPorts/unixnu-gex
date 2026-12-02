@@ -819,7 +819,7 @@ export class System extends EventTarget {
     // The page answers host calls (`hostCalls`): every process gets a
     // /dev/gex-host.
     step(k.r('k_host_calls_serve'));
-    step(this.#programs.start({ init: !!this.#init, launchd: !!this.#opts.darwin && this.#init?.[0]?.[0] === '/sbin/launchd' }));
+    step(this.#programs.start({ init: !!this.#init, launchd: !!this.#opts.darwin && this.#init?.[0]?.[0] === '/sbin/launchd', darwin: !!this.#opts.darwin }));
     // Each process that crashes, to the page (`crash` events).
     if (k.has('k_crash_queue')) step(this.#watchCrashes(k));
     const opt = (f, ...a) => (k.has(f) ? [{ f, a }] : []);

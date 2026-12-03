@@ -110,7 +110,7 @@ const setAttrs = (path, value) => (process.platform === 'darwin'
   ? execFileSync('xattr', ['-w', 'user.gex.darwin.attrs', value, path])
   : execFileSync('setfattr', ['-n', 'user.gex.darwin.attrs', '-v', value, path]));
 
-export const outputs = { busybox: ['bb.tar.zst', 'rt-side.so'], slim: ['slim'], package: ['pkg', 'pkg-no-m64'], 'gl-probes': ['gl-probes.json'], wine64: ['wine64.tar', 'wine64-lazy.json', 'wine64'], 'win-progs': ['win-progs.tar'], 'win-media': ['win-media.tar'], 'wine64-units': ['wine64-units'], kde: ['kde'], 'wine-site': ['wine-site'], mem64: ['mem64-pick.x86', 'mem64-miss.x86', 'mem64-retry.x86', 'no-m64'], 'mesa-cold': ['mesa-cold'], 'native-progs': ['mount-tmpfs.x86', 'mount-tmpfs.a64', 'truncate-path.x86', 'truncate-path.a64', 'big-write.x86', 'big-write.a64'], 'darwin-static': ['darwin-static.json', 'darwin-static'], 'darwin-root': ['darwin-root'], 'darwin-disk': ['darwin-disk.json', 'darwin-disk'], 'darwin-dyn': ['darwin-dyn.json', 'darwin-dyn'], 'darwin-metal': ['darwin-metal.json', 'darwin-metal'] };
+export const outputs = { busybox: ['bb.tar.zst', 'rt-side.so'], slim: ['slim'], package: ['pkg', 'pkg-no-m64'], 'gl-probes': ['gl-probes.json'], wine64: ['wine64.tar', 'wine64-lazy.json', 'wine64'], 'win-progs': ['win-progs.tar'], 'win-media': ['win-media.tar'], 'wine64-units': ['wine64-units'], kde: ['kde'], 'wine-site': ['wine-site'], mem64: ['mem64-pick.x86', 'mem64-miss.x86', 'mem64-retry.x86', 'no-m64'], 'mesa-cold': ['mesa-cold'], 'native-progs': ['mount-tmpfs.x86', 'mount-tmpfs.a64', 'truncate-path.x86', 'truncate-path.a64', 'big-write.x86', 'big-write.a64'], 'darwin-static': ['darwin-static.json', 'darwin-static'], 'darwin-root': ['darwin-root'], 'darwin-disk': ['darwin-disk.json', 'darwin-disk'], 'darwin-dyn': ['darwin-dyn.json', 'darwin-dyn'], 'darwin-metal': ['darwin-metal.json', 'darwin-metal'], 'darwin-iomfb': ['darwin-iomfb.json', 'darwin-iomfb'] };
 
 /** The `darwin-static` image's programs (tests/darwin/bin, as
  *  tests/darwin/build.sh builds them), and the boot payload's files
@@ -486,6 +486,31 @@ export const images = {
       files.push(f);
     }
     writeFileSync(join(work, 'darwin-metal.json'), JSON.stringify({ boot: files, bundle: bundleFiles }));
+    return null;
+  },
+  async 'darwin-iomfb'(work) {
+    const boot = process.env.GEX_DARWIN_BOOT;
+    if (!boot || !existsSync(join(boot, 'TrustCache'))) return 'GEX_DARWIN_BOOT: the device\'s boot payload (its TrustCache bundle, Sandbox profiles, ...)';
+    const progs = ['iomfb', 'iomfbmain'];
+    for (const p of progs) if (!existsSync(join(ROOT, 'tests/darwin/bin', p))) return `no tests/darwin/bin/${p} (tests/darwin/build.sh)`;
+    const out = join(work, 'darwin-iomfb');
+    rmSync(out, { recursive: true, force: true });
+    mkdirSync(join(out, 'boot'), { recursive: true });
+    for (const p of progs) copyFileSync(join(ROOT, 'tests/darwin/bin', p), join(out, p));
+    const tc = spawnSync('python3', [
+      '-I', join(ROOT, 'tools/darwin-trust-cache.py'),
+      '-o', join(out, 'boot/TrustCache'),
+      '--bundle', join(boot, 'TrustCache'),
+      ...progs.map((p) => join(out, p)),
+    ], { encoding: 'utf8' });
+    if (tc.status !== 0) throw new Error(`tools/darwin-trust-cache.py: ${(tc.stderr || tc.stdout).trim()}`);
+    const files = ['TrustCache'];
+    for (const f of DARWIN_BOOT) {
+      if (!existsSync(join(boot, f))) continue;
+      copyFileSync(join(boot, f), join(out, 'boot', f));
+      files.push(f);
+    }
+    writeFileSync(join(work, 'darwin-iomfb.json'), JSON.stringify({ boot: files }));
     return null;
   },
   async 'darwin-static'(work) {

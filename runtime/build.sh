@@ -23,11 +23,12 @@
 set -e
 MODE=mp
 [ "${1:-}" != --single ] || { MODE=sp; shift; }
-OUT=$(realpath -m "${1:?usage: runtime/build.sh [--single] DIR}")
+OUT_ARG=${1:?usage: runtime/build.sh [--single] DIR}
+mkdir -p "$OUT_ARG"
+OUT=$(cd "$OUT_ARG" && pwd)
 RT=$(cd "$(dirname "$0")" && pwd)
 WEB=$RT
 PUB=$RT/files/out/gex
-mkdir -p "$OUT"
 
 STAGE=$(mktemp -d -p "$WEB" .runtime-pkg.XXXXXX)
 CONFIG=$STAGE/vite.config.mjs
@@ -69,6 +70,15 @@ done
 if [ -f "$G/gex_browser.x86.shared.wasm" ]; then
     for f in gex_browser.x86.m64.shared.wasm seed.x86.m64.shared.wasm gex_kernel.x86.m64.wasm; do
         [ -f "$PUB/$f" ] || { echo "runtime/build.sh: no $PUB/$f: an x86 process with GEX_MEM64 would not start (GEX_ARCH=x86 GEX_MEM64=1 hosts/kernel/build.sh and hosts/browser/build.sh)" >&2; exit 1; }
+        cp "$PUB/$f" "$G/$f"
+        strip_wasm "$G/$f"
+    done
+fi
+# An aarch64 guest's memory64 shim, seeds (Linux + Darwin) and kernel
+# (multi-threaded build only: Darwin programs require 64-bit shared memory).
+if [ $MODE = mp ] && [ -f "$G/gex_browser.shared.wasm" ] && [ -f "$PUB/gex_browser.m64.shared.wasm" ]; then
+    for f in gex_browser.m64.shared.wasm seed.m64.shared.wasm seed.m64.darwin.shared.wasm gex_kernel.m64.wasm; do
+        [ -f "$PUB/$f" ] || { echo "runtime/build.sh: no $PUB/$f (GEX_MEM64=1 hosts/browser/build.sh)" >&2; exit 1; }
         cp "$PUB/$f" "$G/$f"
         strip_wasm "$G/$f"
     done

@@ -1,5 +1,4 @@
-//! The ring in shared memory between the guest's Workers and the GPU Worker
-//! (plan section 3.3: "Requests come from the guest's Workers over a ring").
+//! The ring in shared memory between the guest's Workers and the GPU Worker.
 //!
 //! One `SharedArrayBuffer` holds a request ring, which every endpoint writes
 //! and the GPU Worker reads, and one ring per endpoint, which the GPU Worker

@@ -20,6 +20,54 @@ export declare const SIGNALS: Readonly<{
  *  `WINEGEX_TZNAME` (the zone's name, for Wine), or `{}` when the browser names none. */
 export declare function hostTimeZone(): { TZ?: string; WINEGEX_TZNAME?: string };
 
+export interface DarwinBootFiles {
+  TrustCache?: Source;
+  'sandbox_profile.bin'?: Source;
+  'sandbox_builtin.bin'?: Source;
+  'sandbox_protobox.bin'?: Source;
+  DeviceTree?: Source;
+  'img4_anchor.der'?: Source;
+  'SystemVolume.attrs'?: Source;
+}
+
+export interface DarwinDeviceFiles {
+  'root.der'?: Source;
+  'device.plist'?: Source;
+  'apticket.der'?: Source;
+  'nvram.bin'?: Source;
+}
+
+export interface DarwinDisk0 {
+  /** URL of the disk0 image, served with HTTP Range support. */
+  url: string | URL;
+  /** Optional `.missing` report text or source for the image. */
+  missing?: Source;
+}
+
+export interface DarwinMetalOptions {
+  /** Optional override URL of `gex_metal_page.js` (default: packaged `/gex/metal/gex_metal_page.js`). */
+  glue?: string | URL;
+  /** Optional override URL of `gex_metal_page_bg.wasm` (default: packaged `/gex/metal/gex_metal_page_bg.wasm`). */
+  wasm?: string | URL;
+  /** Optional `OffscreenCanvas` transferred to the GPU Worker for `IOMobileFramebuffer` presentation. */
+  canvas?: OffscreenCanvas | null;
+}
+
+export interface DarwinOptions {
+  /** Boot payload files (`TrustCache`, sandbox profiles, `DeviceTree`, ...). */
+  boot?: DarwinBootFiles;
+  /** Stop a Darwin process at any unimplemented call reported by the kernel. */
+  strict?: boolean;
+  /** Under `strict`, still allow documented host stand-ins (such as the browser busy-time thread clock). */
+  allowStandIn?: boolean;
+  /** Ranged-HTTP `disk0` image served to the kernel. */
+  disk0?: DarwinDisk0;
+  /** Public files of the web device identity (`root.der`, `device.plist`, `apticket.der`, `nvram.bin`). */
+  device?: DarwinDeviceFiles;
+  /** Enable the browser WebGPU Metal GPU Worker and `IOMobileFramebuffer` presentation sink. */
+  metal?: boolean | DarwinMetalOptions;
+}
+
 export interface SystemOptions {
   /** The directory that holds `gex/` (default: beside the modules). */
   baseUrl?: string;
@@ -46,6 +94,8 @@ export interface SystemOptions {
    *  read from the tree at boot. Given, the kernel and runtime load while the
    *  page lays out its files. */
   arch?: 'x86' | 'aarch64';
+  /** Boot configuration for Darwin (iOS/iPadOS) ARM64 guests. */
+  darwin?: DarwinOptions;
   /** Switches for debugging (`{ strace: 1 }`, `{ console: true }`, `{ log: '1' }`
    *  for the runtime's default lines); not a stable API. */
   debug?: Record<string, unknown>;

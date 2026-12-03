@@ -1047,6 +1047,10 @@ pub struct ProcTable {
     /// Where the table is somewhere else: the memory of the process whose
     /// host holds this table, its own ([`Self::set_own_memory`]).
     own_memory: std::sync::OnceLock<Arc<dyn PeerMem>>,
+    /// Where the table is somewhere else: this host's own process address
+    /// space (`pid`, [`PeerVm`]), published by [`Self::set_vm`] and returned
+    /// by [`Self::vm`] for its own `pid` alone (`ENOSYS` for any other pid).
+    own_vm: Mutex<Option<(i32, Arc<PeerVm>)>>,
 }
 
 impl std::fmt::Debug for ProcTable {
@@ -1143,6 +1147,7 @@ impl ProcTable {
             }),
             shutdown_cv: std::sync::Condvar::new(),
             own_memory: std::sync::OnceLock::new(),
+            own_vm: Mutex::new(None),
         };
         // forkproc's cloning of initproc: init is internal, in no band.
         t.jetsam().add(INIT_PID, 0, true, crate::darwin::memorystatus::relaunch::UNKNOWN);
@@ -1443,10 +1448,18 @@ impl ProcTable {
     }
 
     /// Publish `pid`'s address space for other processes (at its start and
-    /// at each `execve`), or withdraw it. A table that is somewhere else
-    /// keeps none: there each process's memory is its own Worker's.
+    /// at each `execve`), or withdraw it. In a remote table (the browser,
+    /// where each Worker owns one process), only this Worker's own process
+    /// address space is kept locally so in-process subsystems (`TaskMemory`,
+    /// `IOSurface`) can inspect and mirror its VMAs.
     pub fn set_vm(&self, pid: i32, vm: Option<Arc<PeerVm>>) {
         if self.remote.is_some() {
+            let mut own = self.own_vm.lock().unwrap_or_else(|e| e.into_inner());
+            match vm {
+                Some(v) => *own = Some((pid, v)),
+                None if own.as_ref().is_some_and(|(p, _)| *p == pid) => *own = None,
+                None => {}
+            }
             return;
         }
         let mut t = self.lock();
@@ -1456,9 +1469,16 @@ impl ProcTable {
     }
 
     /// `pid`'s address space as last published: `ESRCH` for no such process
-    /// or one that has exited, `ENOSYS` where the table keeps none.
+    /// or one that has exited, `ENOSYS` where the table keeps none (or for
+    /// another process in a remote table).
     pub fn vm(&self, pid: i32) -> Result<Arc<PeerVm>, Errno> {
         if self.remote.is_some() {
+            let own = self.own_vm.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((p, v)) = own.as_ref() {
+                if *p == pid {
+                    return Ok(Arc::clone(v));
+                }
+            }
             return Err(Errno::ENOSYS);
         }
         let t = self.lock();

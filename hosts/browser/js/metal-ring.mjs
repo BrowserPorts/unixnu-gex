@@ -41,7 +41,7 @@ export function createRing({ endpoints = 1024, requestSize = 1 << 20, endpointSi
 
 /** One process's kernel's side of the ring. */
 export class Endpoint {
-  constructor(sab) {
+  constructor(sab, id = null) {
     this.w = new Int32Array(sab);
     this.b = new Uint8Array(sab);
     if (this.w[W.MAGIC] !== MAGIC || this.w[W.VERSION] !== VERSION) throw new Error('not a ring of version 1');
@@ -49,7 +49,7 @@ export class Endpoint {
     this.requestSize = this.w[W.REQUEST_SIZE];
     this.endpointSize = this.w[W.ENDPOINT_SIZE];
     this.requestBase = requestOffset(this.endpoints);
-    this.id = Atomics.add(this.w, W.NEXT_ENDPOINT, 1);
+    this.id = id === null ? Atomics.add(this.w, W.NEXT_ENDPOINT, 1) : (id >>> 0);
     if (this.id >= this.endpoints) {
       throw new Error(`the ring has no endpoint left (it holds ${this.endpoints}; numbers are not reused)`);
     }

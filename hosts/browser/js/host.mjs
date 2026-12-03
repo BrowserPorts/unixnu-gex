@@ -24,7 +24,7 @@ function narrate(text) {
  * scraping, which fails open. See task 146.
  */
 import { single } from './single.mjs';
-import { SP_CODE } from './mode.mjs';
+import { SP_CODE, MP_CODE } from './mode.mjs';
 import { forkTransfer } from './fork-transfer.mjs';
 import { UsdClock } from './usd-clock.mjs';
 import { HELPER_STACK_COUNT, wasmMemory } from './lazy-fetch.mjs';
@@ -780,8 +780,8 @@ export class ProcessHost {
     this.#onFork = onFork;
     this.#onExit = onExit;
     this.#readStdin = readStdin;
-    if (extra?.darwin?.metal && typeof Worker === 'function' && typeof SharedArrayBuffer === 'function') {
-      const { glue, canvas } = extra.darwin.metal;
+    if (MP_CODE && extra?.darwin?.metal && typeof Worker === 'function' && typeof SharedArrayBuffer === 'function') {
+      const { glue, wasm, canvas } = extra.darwin.metal;
       this.#metalRing = createRing();
       const mw = new Worker(new URL('./metal-worker.mjs', import.meta.url), { type: 'module' });
       mw.addEventListener?.('message', (e) => {
@@ -790,7 +790,7 @@ export class ProcessHost {
         else if (msg?.trapped) this.#onOutput(2, `[gex] GPU Worker trapped: ${msg.trapped}\n`, 0);
         else if (msg?.failed) this.#onOutput(2, `[gex] GPU Worker failed: ${msg.failed}\n`, 0);
       });
-      mw.postMessage({ start: { glue, ring: this.#metalRing } });
+      mw.postMessage({ start: { glue, wasm, ring: this.#metalRing } });
       if (canvas) mw.postMessage({ canvas }, [canvas]);
       this.#metalWorker = mw;
       extra = { ...extra, darwin: { ...extra.darwin, metal: undefined, metalRing: this.#metalRing } };
@@ -2220,8 +2220,8 @@ export class ProcessHost {
           }
           spare.ref.key = key;
           if (logNamed('spare')) console.warn(`[spare] ${key}: on ${spare.key}, ${spare.parked || spare.waiting ? 'ready' : held ? 'still starting' : 'catching up'}`);
-          const { tid, ctx, pc, procOpts, cloneAt } = m.thread;
-          spare.w.postMessage({ kind: 'spareGo', thread: { tid, ctx, pc, procOpts, cloneAt } });
+          const { tid, ctx, pc, procOpts, cloneAt, metalTable } = m.thread;
+          spare.w.postMessage({ kind: 'spareGo', thread: { tid, ctx, pc, procOpts, cloneAt, metalTable } });
         } else {
           this.#threadWorker(pid, key, { kind: 'thread', ...m.thread, park: !this.#foreign(proc) && !!this.#extra?.shared && !(SP_CODE && single.on) });
         }

@@ -1301,12 +1301,17 @@ pub fn open_user_client(k: &mut crate::syscalls::Kernel, service: u32, ty: u32) 
     let comm = k.darwin_public(pid).map(|(p, _)| String::from_utf8_lossy(&p.comm).into_owned()).unwrap_or_default();
     let creator = format!("pid {pid}, {comm}");
     // The service's state (IOSurfaceRoot's surfaces and ids, the
-    // framebuffer's display, the accelerator's connections) is each
-    // process's own copy in the page: a service another process of the
-    // page opened is in its memory.
-    if let Some(h) = super::held::claim(super::held::Kind::IoService, &service.to_le_bytes(), pid) {
-        k.darwin_elsewhere(&format!("the IOKit service {} (a user client of it)", name(t, service)), h);
-        return Err(ret::UNSUPPORTED);
+    // framebuffer's display, the accelerator's connections without a shared
+    // host executor) is each process's own copy in the page: a service another
+    // process of the page opened is in its memory. When the page GPU Worker
+    // (`accel::host`) is installed, `AGXAcceleratorG9G_A0` connections all go
+    // to that single system-wide executor, so multiple processes can open it.
+    let shared_accel = n.class == super::accel::CLASS && super::accel::host::host().is_some();
+    if !shared_accel {
+        if let Some(h) = super::held::claim(super::held::Kind::IoService, &service.to_le_bytes(), pid) {
+            k.darwin_elsewhere(&format!("the IOKit service {} (a user client of it)", name(t, service)), h);
+            return Err(ret::UNSUPPORTED);
+        }
     }
     let (class, kind, default_locking) = match n.class {
         // IOService::newUserClient by the container's IOUserClientClass

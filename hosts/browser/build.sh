@@ -97,7 +97,7 @@ EXTRA=""
 OUT=target/wasm32-unknown-unknown$TSUF/release/gex_browser.wasm
 RUSTFLAGS="$LINK" cargo build -p gex-browser --target wasm32-unknown-unknown --release $FEATURES --target-dir target${TSUF:+/x86-browser}
 [ -n "$TSUF" ] && OUT=target/x86-browser/wasm32-unknown-unknown/release/gex_browser.wasm
-echo "hosts/browser: $(stat -c%s "$OUT") bytes${ARCH_FEAT:+ ($ARCH_FEAT)}${GEX_HEAP_COUNTERS:+ (heap counters on)}"
+echo "hosts/browser: $(wc -c < "$OUT" | tr -d ' ') bytes${ARCH_FEAT:+ ($ARCH_FEAT)}${GEX_HEAP_COUNTERS:+ (heap counters on)}"
 
 # Install it where *everything* loads it from, and check it before anything
 # does.
@@ -196,7 +196,7 @@ if [ -z "${GEX_NO_SHARED_MEMORY:-}" ] && rustup toolchain list 2>/dev/null | gre
         # Worker was the one artifact the site could not load. The page ran
         # every thread inline instead and nothing said so.
         cp "$SHARED" "$PUB/gex_browser$INFIX.shared.wasm"
-        echo "hosts/browser: $(stat -c%s "$SHARED") bytes (shared memory)"
+        echo "hosts/browser: $(wc -c < "$SHARED" | tr -d ' ') bytes (shared memory)"
     else
         # Loudly, and with the reason.
         #
@@ -265,7 +265,7 @@ if [ -n "${GEX_MEM64:-}" ]; then
     # And an AArch64 Darwin process's, made with its translator switches
     # (`gexc seed --darwin`): its `enter` reads its tables where they are.
     [ -n "$ARCH_FEAT" ] || $GEXC seed --mem64 --darwin -o runtime/files/out/gex/seed.m64.darwin.shared.wasm >/dev/null
-    echo "hosts/browser: $(stat -c%s "$M64OUT") bytes (wasm64, memory64), seed$INFIX.m64.shared.wasm"
+    echo "hosts/browser: $(wc -c < "$M64OUT" | tr -d ' ') bytes (wasm64, memory64), seed$INFIX.m64.shared.wasm"
 fi
 
 node runtime/files/build-inputs.mjs stamp runtime/files/out/gex "gex_browser$INFIX=$INPUTS_KEY"

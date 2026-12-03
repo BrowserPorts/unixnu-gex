@@ -153,6 +153,7 @@ fn start(h: &mut Host, path: &str, argv: &[String], envp: &[String]) -> Result<u
         // (`memmap::claim_fixed`), the memory grown over what it maps.
         mm.set_high_arena(gex_abi::DARWIN_GUEST_FLOOR, gex_abi::LIMIT64);
     }
+    super::publish_own_vm(&h.kernel);
     h.kernel.exe_path = path.to_string();
     h.kernel.argv = argv.to_vec();
     h.kernel.envp = envp.to_vec();
@@ -757,6 +758,8 @@ pub(crate) fn fork_child_start(h: &mut Host, region: Option<gex_kernel::darwin::
     if let Err(e) = join_system(h) {
         panic!("gex: fork's child {}: its Worker cannot join the system its parent booted from: {e}", h.kernel.pid);
     }
+    super::metal::install_if_ready();
+    super::publish_own_vm(&h.kernel);
     let k = &mut h.kernel;
     let pid = k.pid;
     let ppid = k.procs.ppid(pid);
@@ -1045,6 +1048,8 @@ pub(crate) fn exec_in_place(h: &mut Host, path: &str, argv: &[String], envp: &[S
         task_end(k);
         return exit_process(-9);
     }
+    super::metal::mark_gone();
+    k.procs.set_vm(k.pid, None);
     vfork::stage_darwin_exec();
     let r = exec_away(h, path, argv, envp);
     vfork::set_darwin_carry(carried.0);
@@ -1145,6 +1150,7 @@ pub(crate) fn task_end(k: &mut gex_kernel::syscalls::Kernel) {
         for tid in left {
             gex_kernel::darwin::workq::thread_ended(tid);
         }
+        k.procs.set_vm(k.pid, None);
     }
 }
 
@@ -1450,6 +1456,9 @@ pub extern "C" fn gex_darwin_thread_calls() -> u32 {
         let poll_due = polled && next_poll.map_or(true, |t| Instant::now() >= t);
         let piped = count > 0 && (woken || poll_due);
         let rewatch = REWATCH.swap(false, Ordering::AcqRel);
+        if !ended {
+            super::metal::poll_async();
+        }
         // The thread calls: the bell rang (here, or another process of the
         // page left this task something: a notify it woke for, a note of a
         // process it listens to, a semaphore's wakeup), or the earliest is

@@ -134,10 +134,12 @@ extern "C" {
     fn net_dup(id: i32) -> i32;
 
     // The page GPU Worker ring (`hosts/metal` + `js/metal-ring.mjs`).
+    // Pointer parameters are `usize` so wasm64 heap buffers above 4 GiB are never truncated.
     fn metal_ring_ready() -> i32;
     fn metal_ring_id() -> i32;
-    fn metal_ring_send(kind: u32, b: u32, ptr: u32, len: u32) -> i32;
-    fn metal_ring_recv(want_kind: u32, token_lo: u32, token_hi: u32, out_ptr: u32, out_cap: u32) -> i32;
+    fn metal_ring_send(ep_id: i32, kind: u32, b: u32, ptr: usize, len: u32) -> i32;
+    fn metal_ring_recv(ep_id: i32, want_kind: u32, token_lo: u32, token_hi: u32, out_ptr: usize, out_cap: u32) -> i32;
+    fn metal_ring_drain(ep_id: i32);
     fn metal_table_begin(count: u32);
     fn metal_table_entry(idx: u32, start: u64, end: u64, prot: u32, offset: u64);
     fn metal_table_end(gone: u32);
@@ -1251,6 +1253,14 @@ fn global_procs() -> Option<Arc<gex_kernel::proc::ProcTable>> {
 /// This Worker's process's memory, as its own kernel reaches it outside a
 /// call's (`ProcTable::own_memory`): the guest's memory from address 0.
 struct OwnMemory;
+
+/// Publish this Worker's own address space in its remote `ProcTable` so
+/// in-process Darwin subsystems (`TaskMemory`, `IOSurface`) can inspect and
+/// mirror its VMAs.
+pub(crate) fn publish_own_vm(k: &Kernel) {
+    let vm = gex_kernel::proc::PeerVm { mm: k.mem.shared(), mem: Arc::new(OwnMemory) };
+    k.procs.set_vm(k.pid, Some(Arc::new(vm)));
+}
 
 impl gex_kernel::proc::PeerMem for OwnMemory {
     fn read(&self, addr: u64, out: &mut [u8]) -> bool {

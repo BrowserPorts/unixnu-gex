@@ -283,6 +283,7 @@ let winsize = () => {};
 port.on((msg) => {
   // A spare's thread, or its letting go (`spareGot`): never a start.
   if (msg?.kind === 'spareGo') {
+    if (msg.thread?.metalTable && workerGex) workerGex.setMetalTable(msg.thread.metalTable);
     if (spareWaiter) spareWaiter(msg.thread ?? null);
     else spareGot = msg;
     spareWaiter = null;
@@ -1002,6 +1003,7 @@ async function handle(msg) {
   gex.onMetalDetach = (memId) => {
     port.post({ kind: 'metal-detach', memId });
   };
+  if (msg.metalTable) gex.setMetalTable(msg.metalTable);
   gex.setDoorWord(msg.doorWord);
   if (msg.door) gex.setDoor(msg.door);
   if (msg.cgen?.mode) gex.useCgen(msg.cgen.mode);
@@ -1253,7 +1255,10 @@ async function handle(msg) {
       if (msg.spare) {
         // Caught up and waiting from here: the host counts it ready (`spareWaiting`).
         msg.spareGo = () => {
-          if (spareGot) return Promise.resolve(spareGot.thread ?? null);
+          if (spareGot) {
+            if (spareGot.thread?.metalTable) gex.setMetalTable(spareGot.thread.metalTable);
+            return Promise.resolve(spareGot.thread ?? null);
+          }
           port.post({ kind: 'spareWaiting' });
           return new Promise((r) => { spareWaiter = r; });
         };

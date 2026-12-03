@@ -49,7 +49,7 @@ self.onmessage = async (e) => {
   }
   try {
     const glue = await import(m.start.glue);
-    await glue.default();
+    await glue.default(m.start.wasm ? { module_or_path: m.start.wasm } : undefined);
     worker = await glue.GpuWorker.start(m.start.ring);
     for (const x of early.splice(0)) take(x);
     const dead = worker.dead();

@@ -6,7 +6,7 @@
 //! page's GPU Worker.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 use std::sync::Mutex;
 
 use gex_kernel::darwin::accel::host::{self, Done, Host, Outcome, TaskMemory};
@@ -35,6 +35,34 @@ const OP_CREATE_TEXTURE_WITH_IOSURFACE: u16 = 0x0205;
 
 static NEXT_TOKEN: AtomicU64 = AtomicU64::new(1);
 static RING_LOCK: Mutex<()> = Mutex::new(());
+/// Shared endpoint ID allocated once per process across all thread Workers.
+static ENDPOINT_ID: AtomicI32 = AtomicI32::new(-1);
+
+fn ensure_endpoint() -> i32 {
+    let id = ENDPOINT_ID.load(Ordering::Acquire);
+    if id >= 0 {
+        return id;
+    }
+    let id = unsafe { super::metal_ring_id() };
+    if id >= 0 {
+        ENDPOINT_ID.store(id, Ordering::Release);
+    }
+    id
+}
+
+/// Drain unsolicited async frames (`KIND_RING`, `KIND_REPORT`) from the GPU
+/// Worker while guest threads may be blocked in `mach_msg`. Called periodically
+/// by `gex_darwin_thread_calls`.
+pub(crate) fn poll_async() {
+    let ep_id = ENDPOINT_ID.load(Ordering::Acquire);
+    if ep_id < 0 {
+        return;
+    }
+    let Ok(_g) = RING_LOCK.try_lock() else {
+        return;
+    };
+    unsafe { super::metal_ring_drain(ep_id) };
+}
 
 fn next_token() -> u64 {
     NEXT_TOKEN.fetch_add(1, Ordering::Relaxed)
@@ -94,6 +122,7 @@ pub(crate) fn mark_gone() {
     if unsafe { super::metal_ring_ready() } == 0 {
         return;
     }
+    ENDPOINT_ID.store(-1, Ordering::Release);
     unsafe {
         super::metal_table_begin(0);
         super::metal_table_end(1);
@@ -101,7 +130,11 @@ pub(crate) fn mark_gone() {
 }
 
 fn send_frame(kind: u32, b: u32, payload: &[u8]) -> Result<(), String> {
-    let rc = unsafe { super::metal_ring_send(kind, b, payload.as_ptr() as u32, payload.len() as u32) };
+    let ep_id = ensure_endpoint();
+    if ep_id < 0 {
+        return Err("the page GPU Worker ring is unavailable".into());
+    }
+    let rc = unsafe { super::metal_ring_send(ep_id, kind, b, payload.as_ptr() as usize, payload.len() as u32) };
     if rc < 0 {
         return Err("the page GPU Worker ring is unavailable".into());
     }
@@ -109,15 +142,20 @@ fn send_frame(kind: u32, b: u32, payload: &[u8]) -> Result<(), String> {
 }
 
 fn recv_frame(want_kind: u32, token: u64) -> Result<Vec<u8>, String> {
+    let ep_id = ensure_endpoint();
+    if ep_id < 0 {
+        return Err("the page GPU Worker ring is unavailable".into());
+    }
     let mut cap = 64 * 1024usize;
     loop {
         let mut buf = vec![0u8; cap];
         let n = unsafe {
             super::metal_ring_recv(
+                ep_id,
                 want_kind,
                 token as u32,
                 (token >> 32) as u32,
-                buf.as_mut_ptr() as u32,
+                buf.as_mut_ptr() as usize,
                 buf.len() as u32,
             )
         };
@@ -154,7 +192,7 @@ struct BrowserMetalHost {
 impl Host for BrowserMetalHost {
     fn open(&self, conn: u64, memory: TaskMemory) {
         let _g = RING_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let mem_id = unsafe { super::metal_ring_id() };
+        let mem_id = ensure_endpoint();
         if mem_id < 0 {
             return;
         }
@@ -176,12 +214,18 @@ impl Host for BrowserMetalHost {
         if op != OP_CREATE_TEXTURE_WITH_IOSURFACE {
             return Vec::new();
         }
-        let payload_len = u32::from_le_bytes([request[4], request[5], request[6], request[7]]) as usize;
-        let end = 8usize.saturating_add(payload_len);
-        if end < 20 || end > request.len() {
+        // Wire record header: opcode(u16), flags(u16), length(u32) counting the whole 8-byte-aligned record.
+        // Trailing fields of CreateTextureWithIOSurface: write_swizzle_enabled(bool) + pad(3) + iosurface(u32) + plane(u64).
+        let record_len = u32::from_le_bytes([request[4], request[5], request[6], request[7]]) as usize;
+        if record_len < 20 || (record_len & 7) != 0 || record_len > request.len() {
             return Vec::new();
         }
-        let id = u32::from_le_bytes([request[end - 12], request[end - 11], request[end - 10], request[end - 9]]);
+        let id = u32::from_le_bytes([
+            request[record_len - 12],
+            request[record_len - 11],
+            request[record_len - 10],
+            request[record_len - 9],
+        ]);
         vec![id]
     }
 

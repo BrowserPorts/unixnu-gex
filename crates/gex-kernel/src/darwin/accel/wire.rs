@@ -176,7 +176,8 @@ pub struct Wire {
 impl Wire {
     /// A new connection of the calling task, given to the executor.
     pub fn new(k: &mut Kernel) -> Wire {
-        let conn = NEXT_CONN.fetch_add(1, Ordering::Relaxed);
+        let seq = NEXT_CONN.fetch_add(1, Ordering::Relaxed);
+        let conn = ((k.pid as u32 as u64) << 32) | (seq & 0xffff_ffff);
         let Some(memory) = TaskMemory::of(&k.procs, k.pid) else {
             return Wire { shared: Err("a WebMetal connection on a host that shares no process's memory with the kernel".to_string()) };
         };

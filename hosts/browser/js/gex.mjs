@@ -2045,26 +2045,49 @@ export class Gex {
   #metalEndpoint = null;
   #metalTable = null;
   #metalWords = null;
-  #metalSeq = 0;
 
   /** Callback invoked when a Darwin Worker attaches its memory and VMA table to the GPU Worker. */
   onMetalAttach = null;
   /** Callback invoked when a Darwin Worker detaches its memory from the GPU Worker. */
   onMetalDetach = null;
 
+  /** Adopt a process's shared Metal VMA mapping table in a spawned thread Worker. */
+  setMetalTable(table) {
+    if (!table) return;
+    this.#metalTable = table;
+    this.#metalWords = new Uint32Array(table);
+  }
+
+  #ensureMetalTable() {
+    if (this.#metalTable) return this.#metalTable;
+    if (!Gex.darwin?.metalRing || !isShared(this.#memory?.buffer)) return null;
+    // 4-word header + 8192 8-word entries (hosts/metal/src/memory.rs layout).
+    const table = new SharedArrayBuffer((4 + 8 * 8192) * 4);
+    this.#metalTable = table;
+    this.#metalWords = new Uint32Array(table);
+    return table;
+  }
+
   #ensureMetal() {
     if (this.#metalEndpoint) return this.#metalEndpoint;
     const ring = Gex.darwin?.metalRing;
     if (!ring || !isShared(this.#memory?.buffer)) return null;
+    const table = this.#ensureMetalTable();
     const ep = new MetalEndpoint(ring);
-    // 4-word header + 8192 8-word entries (hosts/metal/src/memory.rs layout).
-    const table = new SharedArrayBuffer((4 + 8 * 8192) * 4);
     this.#metalEndpoint = ep;
-    this.#metalTable = table;
-    this.#metalWords = new Uint32Array(table);
-    this.#metalSeq = 0;
     this.onMetalAttach?.(ep.id, this.#memory, table);
     return ep;
+  }
+
+  #metalEndpointFor(epId) {
+    if (epId >= 0) {
+      if (this.#metalEndpoint && this.#metalEndpoint.id === (epId >>> 0)) return this.#metalEndpoint;
+      const ring = Gex.darwin?.metalRing;
+      if (!ring) return null;
+      this.#metalEndpoint = new MetalEndpoint(ring, epId >>> 0);
+      return this.#metalEndpoint;
+    }
+    return this.#ensureMetal();
   }
 
   #dispatchMetalAsync(ep) {
@@ -2705,15 +2728,16 @@ export class Gex {
         // The page GPU Worker ring (`hosts/metal` + `js/metal-ring.mjs`).
         metal_ring_ready: () => (Gex.darwin?.metalRing && isShared(this.#memory?.buffer) ? 1 : 0),
         metal_ring_id: () => this.#ensureMetal()?.id ?? -1,
-        metal_ring_send: (kind, b, ptr, len) => {
-          const ep = this.#ensureMetal();
+        metal_ring_send: (epId, kind, b, ptr, len) => {
+          const ep = this.#metalEndpointFor(epId);
           if (!ep) return -1;
-          const bytes = len ? this.#bytes().slice(ptr >>> 0, (ptr >>> 0) + (len >>> 0)) : new Uint8Array(0);
+          const at = addrNum(ptr);
+          const bytes = len ? this.#bytes().slice(at, at + (len >>> 0)) : new Uint8Array(0);
           ep.send(kind >>> 0, bytes, b >>> 0);
           return 0;
         },
-        metal_ring_recv: (wantKind, tokenLo, tokenHi, outPtr, outCap) => {
-          const ep = this.#ensureMetal();
+        metal_ring_recv: (epId, wantKind, tokenLo, tokenHi, outPtr, outCap) => {
+          const ep = this.#metalEndpointFor(epId);
           if (!ep) return -1;
           const want = wantKind >>> 0;
           const wantToken = (BigInt(tokenHi >>> 0) << 32n) | BigInt(tokenLo >>> 0);
@@ -2738,15 +2762,19 @@ export class Gex {
             ep.inbox.unshift(msg);
             return -msg.payload.byteLength;
           }
-          if (msg.payload.byteLength) this.#bytes().set(msg.payload, outPtr >>> 0);
+          if (msg.payload.byteLength) this.#bytes().set(msg.payload, addrNum(outPtr));
           return msg.payload.byteLength;
         },
+        metal_ring_drain: (epId) => {
+          const ep = this.#metalEndpointFor(epId);
+          if (!ep) return;
+          ep.drain();
+          this.#dispatchMetalAsync(ep);
+        },
         metal_table_begin: (count) => {
-          const ep = this.#ensureMetal();
-          if (!ep || !this.#metalWords) return;
-          const seq = (this.#metalSeq + 1) | 1;
-          this.#metalSeq = seq;
+          if (!this.#metalWords || !this.#metalTable) return;
           const i32 = new Int32Array(this.#metalTable);
+          const seq = ((Atomics.load(i32, 0) >>> 0) + 1) | 1;
           Atomics.store(i32, 0, seq | 0);
           this.#metalWords[1] = count >>> 0;
         },
@@ -2769,9 +2797,8 @@ export class Gex {
         metal_table_end: (gone) => {
           if (!this.#metalWords || !this.#metalTable) return;
           this.#metalWords[2] = gone ? 1 : 0;
-          const seq = (this.#metalSeq + 1) & ~1;
-          this.#metalSeq = seq;
           const i32 = new Int32Array(this.#metalTable);
+          const seq = ((Atomics.load(i32, 0) >>> 0) + 1) & ~1;
           Atomics.store(i32, 0, seq | 0);
           if (gone && this.#metalEndpoint) {
             this.onMetalDetach?.(this.#metalEndpoint.id);
@@ -3570,6 +3597,7 @@ export class Gex {
       ctx: 0,
       pc: 0n,
       memory: this.#memory,
+      metalTable: this.#ensureMetalTable() ?? undefined,
       moduleStore: this.#moduleStore ?? undefined,
       compat: 0,
       procOpts: this.#opts,
@@ -4752,6 +4780,9 @@ export class Gex {
     // A program that starts threads gets spares for the next ones, however
     // few modules it had when it was served (a Wine process has one then).
     this.#offerSpare(0, true);
+    if (this.#darwin && Gex.darwin?.metalRing && !thread.metalTable) {
+      thread.metalTable = this.#ensureMetalTable() ?? undefined;
+    }
     await this.#env.spawnThread(thread);
   }
 

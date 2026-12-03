@@ -104,6 +104,14 @@ if [ -f "$PUB/$XW/Xwayland.mjs" ]; then
 else
     echo "runtime/build.sh: no $PUB/$XW (ports/xwayland/build.sh): X11 programs will not start" >&2
 fi
+# The page's Metal GPU Worker (hosts/metal/build.sh): multi-threaded build
+# only (needs SharedArrayBuffer).
+if [ $MODE = mp ] && [ -f "$PUB/metal/gex_metal_page.js" ] && [ -f "$PUB/metal/gex_metal_page_bg.wasm" ]; then
+    mkdir -p "$G/metal"
+    cp "$PUB/metal/gex_metal_page.js" "$G/metal/gex_metal_page.js"
+    cp "$PUB/metal/gex_metal_page_bg.wasm" "$G/metal/gex_metal_page_bg.wasm"
+    strip_wasm "$G/metal/gex_metal_page_bg.wasm"
+fi
 
 # Their list (src/runtime-files.js), each by its own new URL(...,
 # import.meta.url): the build below takes every one in, and so does a page's
@@ -341,6 +349,11 @@ fi
 [ -z "$ZSTD" ] || section "zstddec" "$ZSTD" "zstddec's LICENSE" "$WEB/vendor/zstddec/zstddec-LICENSE"
 WISP=$(in_pkg 'net-wisp.mjs')
 [ -z "$WISP" ] || section "wisp-js 0.4.1 (MercuryWorkshop)" "$WISP" "the package's LICENSE (src/net/vendor/wisp-js/SOURCE)" "$RT/src/net/vendor/wisp-js/LICENSE"
+METALW=$(in_pkg 'gex_metal_page_bg*.wasm')
+if [ -n "$METALW" ]; then
+    section "WebMetal" "$METALW" "third_party/WebMetal/LICENSE and NOTICE" "$WEB/../third_party/WebMetal/LICENSE" "$WEB/../third_party/WebMetal/NOTICE"
+    section "AirWgsl" "$METALW" "third_party/AirWgsl/LICENSE and NOTICE" "$WEB/../third_party/AirWgsl/LICENSE" "$WEB/../third_party/AirWgsl/NOTICE"
+fi
 RUSTW=$(in_pkg 'gex_browser*.wasm' 'gex_kernel*.wasm' 'gexhostwl*.wasm')
 if [ -n "$RUSTW" ]; then
     SYSROOT=$(cd "$WEB/.." && rustc --print sysroot)

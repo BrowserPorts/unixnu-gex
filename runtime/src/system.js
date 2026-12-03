@@ -21,6 +21,7 @@ import { Kernel, errno } from './kernel.js';
 import { Files } from './kfs.js';
 import { Programs } from './programs.js';
 import files from './runtime-files.js';
+import { assetUrl } from './host/page-env.js';
 import { SP_CODE, MP_CODE } from '../../hosts/browser/js/mode.mjs';
 import { serveSlots, claimStore, storeBusy } from '../../hosts/browser/js/blocks.mjs';
 
@@ -257,8 +258,8 @@ export class System extends EventTarget {
       if (typeof darwin !== 'object' || darwin === null) throw new TypeError('System: darwin is { boot, strict, allowStandIn, disk0, device, metal }');
       for (const k of Object.keys(darwin)) if (!['boot', 'strict', 'allowStandIn', 'disk0', 'device', 'metal'].includes(k)) throw new TypeError(`System: darwin has no option ${k}`);
       if (darwin.metal !== undefined && darwin.metal !== false && darwin.metal !== true) {
-        if (typeof darwin.metal !== 'object' || darwin.metal === null) throw new TypeError('System: darwin.metal is true or { glue, canvas }');
-        for (const k of Object.keys(darwin.metal)) if (!['glue', 'canvas'].includes(k)) throw new TypeError(`System: darwin.metal has no option ${k}`);
+        if (typeof darwin.metal !== 'object' || darwin.metal === null) throw new TypeError('System: darwin.metal is true or { glue, wasm, canvas }');
+        for (const k of Object.keys(darwin.metal)) if (!['glue', 'wasm', 'canvas'].includes(k)) throw new TypeError(`System: darwin.metal has no option ${k}`);
       }
       if (darwin.device !== undefined) {
         if (typeof darwin.device !== 'object' || darwin.device === null) throw new TypeError('System: darwin.device is the web device\'s public files, { name: bytes }');
@@ -638,10 +639,14 @@ export class System extends EventTarget {
     for (const [name, src] of Object.entries(d.device ?? {})) await put(`device/${name}`, src, `darwin.device.${name}`);
     let metal = null;
     if (d.metal) {
-      const glue = d.metal.glue
-        ? new URL(String(d.metal.glue), globalThis.location?.href).href
-        : new URL('gex_metal_page.js', new URL(this.#opts.baseUrl.replace(/\/*$/, '/'), globalThis.location?.href)).href;
-      metal = { glue, canvas: d.metal.canvas ?? null };
+      const glue = new URL(
+        d.metal.glue ? String(d.metal.glue) : assetUrl('/gex/metal/gex_metal_page.js'),
+        globalThis.location?.href,
+      ).href;
+      const wasm = d.metal.wasm
+        ? new URL(String(d.metal.wasm), globalThis.location?.href).href
+        : d.metal.glue ? undefined : new URL(assetUrl('/gex/metal/gex_metal_page_bg.wasm'), globalThis.location?.href).href;
+      metal = { glue, wasm, canvas: d.metal.canvas ?? null };
     }
     return { boot, strict: d.strict, allowStandIn: d.allowStandIn, metal };
   }

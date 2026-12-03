@@ -6,14 +6,14 @@
 /** A ustar archive of the one file `path` (relative), mode 0755, with a
  *  pax header that carries `xattrs` (`SCHILY.xattr.<name>`), as
  *  `tar --xattrs` writes one. */
-export function tarWithXattrs(path, body, xattrs) {
+export function tarWithXattrs(path, body, xattrs, mode = 0o755) {
   const enc = new TextEncoder();
   const header = (name, size, type) => {
     const h = new Uint8Array(512);
     const put = (at, len, text) => h.set(enc.encode(text).subarray(0, len), at);
     const oct = (at, len, v) => put(at, len, `${v.toString(8).padStart(len - 1, '0')}\0`);
     put(0, 100, name);
-    oct(100, 8, 0o755);
+    oct(100, 8, mode);
     oct(108, 8, 0);
     oct(116, 8, 0);
     oct(124, 12, size);
@@ -47,3 +47,6 @@ export function tarWithXattrs(path, body, xattrs) {
 
 /** The owner record tests/darwin/run.sh's `place` gives a program. */
 export const ROOT_OWNED = { 'user.gex.darwin.attrs': 'uid=0 gid=0 mode=0755 flags=0' };
+
+/** The owner record for a root-owned non-executable file (plists, resources). */
+export const ROOT_FILE = { 'user.gex.darwin.attrs': 'uid=0 gid=0 mode=0644 flags=0' };

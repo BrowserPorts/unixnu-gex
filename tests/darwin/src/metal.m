@@ -6,8 +6,7 @@
 // plugin, the accelerator's WebMetal connection and the host executor. Every output is checked against what Metal defines for it,
 // computed here; the line printed ends with a digest (FNV-1a, 64 bits) of
 // all of them, which the same program prints on the macOS test shim's
-// device (phase 4 of the WebMetal plan) over the same WebGPU
-// implementation.
+// device over the same WebGPU implementation.
 //
 // In the guest the device's class must come from the plugin's executable,
 // AGXMetalA10.bundle/WebMetal, with the shared cache's AGXMetalA10, the A10X
